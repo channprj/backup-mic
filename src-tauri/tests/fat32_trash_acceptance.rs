@@ -64,7 +64,11 @@ fn foundation_moves_a_whole_session_on_the_isolated_fat32_fixture() {
         let source_wav = session.join(name);
         let destination_m4a = destination.join(PathBuf::from(name).with_extension("m4a"));
         tools
-            .convert_aac_lc_128k(&source_wav, &destination_m4a)
+            .convert_aac_lc_128k(
+                &source_wav,
+                &destination_m4a,
+                &backup_core::backup::CancellationToken::default(),
+            )
             .unwrap();
         let inspected = tools.inspect(&destination_m4a).unwrap();
         assert_eq!(inspected.container, "m4af");
@@ -143,7 +147,11 @@ fn foundation_moves_only_the_requested_generic_session_on_the_isolated_fat32_fix
     fs::create_dir_all(destination_path.parent().unwrap()).unwrap();
     let tools = AppleAudioTools;
     tools
-        .convert_aac_lc_128k(&source_path, &destination_path)
+        .convert_aac_lc_128k(
+            &source_path,
+            &destination_path,
+            &backup_core::backup::CancellationToken::default(),
+        )
         .unwrap();
     let inspected = tools.inspect(&destination_path).unwrap();
     assert_eq!(inspected.container, "m4af");

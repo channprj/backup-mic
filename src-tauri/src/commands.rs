@@ -18,6 +18,7 @@ use crate::{
     clock,
     dto::{AppSnapshotDto, RuleTestResultDto, TrashProposalSummaryDto},
     orchestrator,
+    platform::macos::priority::{Priority, run_at},
 };
 
 pub(crate) use backup_core::initial_setup::DESTINATION_SETTING;
@@ -190,7 +191,9 @@ pub async fn prepare_trash(
     let state = state.inner().clone();
     let join_state = state.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        match orchestrator::prepare_trash_for_source(&app, &state, &source_id) {
+        match run_at(Priority::Utility, || {
+            orchestrator::prepare_trash_for_source(&app, &state, &source_id)
+        }) {
             Ok(summary) => Ok(summary),
             Err(error) => {
                 state.report_failure("prepare_trash", "source_revalidation", &error, None, None);
@@ -224,7 +227,9 @@ pub async fn confirm_trash(
     let source_id = state.awaiting_deletion_source();
     let error_source_id = source_id.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        match orchestrator::confirm_trash(&app, &state, &proposal_id) {
+        match run_at(Priority::Utility, || {
+            orchestrator::confirm_trash(&app, &state, &proposal_id)
+        }) {
             Ok(()) => state.snapshot_with_activity(),
             Err(error) => {
                 state.report_failure("confirm_trash", "trash", &error, None, None);

@@ -1,16 +1,28 @@
-use std::{ffi::OsString, path::Path, process::Command};
+use std::{ffi::OsString, path::Path, process::Stdio, time::Duration};
 
 use backup_core::{
     artifact::{AudioDescription, M4A_TARGET_BITRATE_BPS},
+    backup::CancellationToken,
     error::CoreError,
 };
 use serde::Deserialize;
 
+use super::priority::{Priority, command_at};
+
 const MAX_TOOL_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+/// How often a running conversion checks for cancellation.
+const CONVERSION_POLL: Duration = Duration::from_millis(100);
 
 pub trait AudioTools: Send + Sync {
     fn inspect(&self, path: &Path) -> Result<AudioDescription, CoreError>;
-    fn convert_aac_lc_128k(&self, input: &Path, output: &Path) -> Result<(), CoreError>;
+    /// Cancelling stops the conversion midway and may leave an incomplete `output`, which the
+    /// caller removes.
+    fn convert_aac_lc_128k(
+        &self,
+        input: &Path,
+        output: &Path,
+        cancellation: &CancellationToken,
+    ) -> Result<(), CoreError>;
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -21,7 +33,7 @@ impl AudioTools for AppleAudioTools {
         if !path.is_absolute() {
             return Err(CoreError::InvalidRequest);
         }
-        let output = Command::new("/usr/bin/afinfo")
+        let output = command_at(Priority::Background, "/usr/bin/afinfo")
             .arg("-x")
             .arg(path)
             .output()
@@ -36,26 +48,55 @@ impl AudioTools for AppleAudioTools {
         parse_afinfo(&output.stdout)
     }
 
-    fn convert_aac_lc_128k(&self, input: &Path, output: &Path) -> Result<(), CoreError> {
-        if !input.is_absolute() || !output.is_absolute() || output.exists() {
-            return Err(CoreError::InvalidRequest);
-        }
-        let result = Command::new("/usr/bin/afconvert")
-            .args(afconvert_arguments(input, output))
-            .output()
-            .map_err(|_| CoreError::AudioToolFailed)?;
-        if !result.status.success()
-            || result.stdout.len() > MAX_TOOL_OUTPUT_BYTES
-            || result.stderr.len() > MAX_TOOL_OUTPUT_BYTES
-        {
-            return Err(CoreError::AudioToolFailed);
-        }
-        let metadata = std::fs::symlink_metadata(output).map_err(CoreError::CopyFailed)?;
-        if !metadata.file_type().is_file() || metadata.len() == 0 {
-            return Err(CoreError::AudioToolFailed);
-        }
-        Ok(())
+    fn convert_aac_lc_128k(
+        &self,
+        input: &Path,
+        output: &Path,
+        cancellation: &CancellationToken,
+    ) -> Result<(), CoreError> {
+        convert(input, output, afconvert_arguments(input, output), &|| {
+            cancellation.is_cancelled()
+        })
     }
+}
+
+/// Runs `afconvert` in the background until it finishes or `cancelled` turns true.
+fn convert(
+    input: &Path,
+    output: &Path,
+    arguments: Vec<OsString>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(), CoreError> {
+    if !input.is_absolute() || !output.is_absolute() || output.exists() {
+        return Err(CoreError::InvalidRequest);
+    }
+    let mut child = command_at(Priority::Background, "/usr/bin/afconvert")
+        .args(arguments)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| CoreError::AudioToolFailed)?;
+    let status = loop {
+        if cancelled() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(CoreError::Cancelled);
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => std::thread::sleep(CONVERSION_POLL),
+            Err(_) => return Err(CoreError::AudioToolFailed),
+        }
+    };
+    if !status.success() {
+        return Err(CoreError::AudioToolFailed);
+    }
+    let metadata = std::fs::symlink_metadata(output).map_err(CoreError::CopyFailed)?;
+    if !metadata.file_type().is_file() || metadata.len() == 0 {
+        return Err(CoreError::AudioToolFailed);
+    }
+    Ok(())
 }
 
 pub fn afconvert_arguments(input: &Path, output: &Path) -> Vec<OsString> {
@@ -83,25 +124,17 @@ pub const TRANSCRIPTION_SAMPLE_RATE_HZ: u32 = 16_000;
 ///
 /// `--mix` downmixes rather than dropping channels, so a two-transmitter stereo recording keeps
 /// both voices.
-pub fn decode_for_transcription(input: &Path, output: &Path) -> Result<(), CoreError> {
-    if !input.is_absolute() || !output.is_absolute() || output.exists() {
-        return Err(CoreError::InvalidRequest);
-    }
-    let result = Command::new("/usr/bin/afconvert")
-        .args(transcription_decode_arguments(input, output))
-        .output()
-        .map_err(|_| CoreError::AudioToolFailed)?;
-    if !result.status.success()
-        || result.stdout.len() > MAX_TOOL_OUTPUT_BYTES
-        || result.stderr.len() > MAX_TOOL_OUTPUT_BYTES
-    {
-        return Err(CoreError::AudioToolFailed);
-    }
-    let metadata = std::fs::symlink_metadata(output).map_err(CoreError::CopyFailed)?;
-    if !metadata.file_type().is_file() || metadata.len() == 0 {
-        return Err(CoreError::AudioToolFailed);
-    }
-    Ok(())
+pub fn decode_for_transcription(
+    input: &Path,
+    output: &Path,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(), CoreError> {
+    convert(
+        input,
+        output,
+        transcription_decode_arguments(input, output),
+        cancelled,
+    )
 }
 
 pub fn transcription_decode_arguments(input: &Path, output: &Path) -> Vec<OsString> {

@@ -91,7 +91,12 @@ impl AudioTools for FakeAudioTools {
         }
     }
 
-    fn convert_aac_lc_128k(&self, _input: &Path, output: &Path) -> Result<(), CoreError> {
+    fn convert_aac_lc_128k(
+        &self,
+        _input: &Path,
+        output: &Path,
+        _cancellation: &CancellationToken,
+    ) -> Result<(), CoreError> {
         fs::write(output, b"m4a!").map_err(CoreError::CopyFailed)
     }
 }

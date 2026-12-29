@@ -77,7 +77,7 @@ impl PcmDecoder for AppleDecoder {
     fn decode(&self, input: &Path) -> Result<Vec<f32>, EngineError> {
         let directory = tempfile::tempdir().map_err(|_| EngineError::DecodeFailed)?;
         let wav = directory.path().join("transcription.wav");
-        decode_for_transcription(input, &wav).map_err(|_| EngineError::DecodeFailed)?;
+        decode_for_transcription(input, &wav, &|| false).map_err(|_| EngineError::DecodeFailed)?;
         read_pcm16_mono(&wav).map_err(|_| EngineError::DecodeFailed)
     }
 }

@@ -299,7 +299,7 @@ pub fn prepare_m4a(
 
     observer(CurrentStage::Conversion);
     cancellation.check()?;
-    if let Err(error) = tools.convert_aac_lc_128k(&wav_path, &part_path) {
+    if let Err(error) = tools.convert_aac_lc_128k(&wav_path, &part_path, cancellation) {
         cleanup_owned_part(&part_path);
         return Err(error);
     }
@@ -658,6 +658,7 @@ mod tests {
             &self,
             _input: &std::path::Path,
             _output: &std::path::Path,
+            _cancellation: &backup_core::backup::CancellationToken,
         ) -> Result<(), CoreError> {
             Err(CoreError::InvalidRequest)
         }

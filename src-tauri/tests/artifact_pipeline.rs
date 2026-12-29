@@ -78,6 +78,7 @@ impl AudioTools for FakeAudioTools {
         &self,
         _input: &Path,
         output: &Path,
+        _cancellation: &CancellationToken,
     ) -> Result<(), backup_core::error::CoreError> {
         fs::write(output, b"m4a!").map_err(backup_core::error::CoreError::CopyFailed)
     }

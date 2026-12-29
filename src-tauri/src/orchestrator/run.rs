@@ -20,6 +20,7 @@ use crate::dto::ProgressDto;
 use crate::lifecycle::AppLifecycle;
 use crate::manual_backup::ManualBackupClaim;
 use crate::platform::macos::audio::AppleAudioTools;
+use crate::platform::macos::priority::{Priority, run_at};
 use crate::platform::macos::trash::MacTrash;
 
 use super::pipeline::{
@@ -109,68 +110,72 @@ pub(crate) fn start_backup(
     let transcription = app
         .try_state::<crate::transcription::TranscriptionService>()
         .map(|service| service.inner().clone());
-    tauri::async_runtime::spawn_blocking(move || match run_backup(&app, &state, &guard, trigger) {
-        Ok(result) => {
-            let interrupted = result.should_resume_after_reconnect();
-            if result.has_real_failure {
-                state.cancel_manual_backup();
-            } else if !interrupted {
-                if let Some(claim) = manual_claim {
-                    state.finish_manual_backup(claim);
+    tauri::async_runtime::spawn_blocking(move || {
+        match run_at(Priority::Utility, || {
+            run_backup(&app, &state, &guard, trigger)
+        }) {
+            Ok(result) => {
+                let interrupted = result.should_resume_after_reconnect();
+                if result.has_real_failure {
+                    state.cancel_manual_backup();
+                } else if !interrupted {
+                    if let Some(claim) = manual_claim {
+                        state.finish_manual_backup(claim);
+                    }
+                } else {
+                    let cancelled = guard.cancellation.is_cancelled();
+                    if let Some(claim) = manual_claim {
+                        state.interrupt_manual_backup_claim(
+                            claim,
+                            result.interrupted_sources,
+                            cancelled,
+                        );
+                    } else if !cancelled {
+                        state.interrupt_manual_backup(result.interrupted_sources);
+                    }
                 }
-            } else {
-                let cancelled = guard.cancellation.is_cancelled();
-                if let Some(claim) = manual_claim {
-                    state.interrupt_manual_backup_claim(
-                        claim,
-                        result.interrupted_sources,
-                        cancelled,
-                    );
-                } else if !cancelled {
-                    state.interrupt_manual_backup(result.interrupted_sources);
+                if !result.has_real_failure && state.manual_backup_is_waiting() {
+                    if interrupted {
+                        state.set_waiting_for_device(&app);
+                    } else {
+                        publish_waiting_for_device(&app, &state, "backup.waiting_for_device");
+                    }
                 }
             }
-            if !result.has_real_failure && state.manual_backup_is_waiting() {
-                if interrupted {
-                    state.set_waiting_for_device(&app);
+            Err(CoreError::Cancelled) => {
+                let reason = if app
+                    .try_state::<AppLifecycle>()
+                    .is_some_and(|lifecycle| lifecycle.is_quitting())
+                {
+                    "app_quit"
                 } else {
+                    "user_cancel"
+                };
+                append_trail(
+                    &state,
+                    AuditLevel::Warning,
+                    "backup.cancelled",
+                    &[("reason", AuditValue::Text(reason))],
+                );
+                state.cancel_manual_backup();
+                state.settle_cancelled_operation(&app);
+            }
+            Err(CoreError::DeviceRemoved) => {
+                let cancelled = guard.cancellation.is_cancelled();
+                if let Some(claim) = manual_claim {
+                    state.interrupt_manual_backup_claim(claim, scheduled_sources, cancelled);
+                } else if !cancelled {
+                    state.interrupt_manual_backup(scheduled_sources);
+                }
+                if !cancelled {
                     publish_waiting_for_device(&app, &state, "backup.waiting_for_device");
                 }
             }
-        }
-        Err(CoreError::Cancelled) => {
-            let reason = if app
-                .try_state::<AppLifecycle>()
-                .is_some_and(|lifecycle| lifecycle.is_quitting())
-            {
-                "app_quit"
-            } else {
-                "user_cancel"
-            };
-            append_trail(
-                &state,
-                AuditLevel::Warning,
-                "backup.cancelled",
-                &[("reason", AuditValue::Text(reason))],
-            );
-            state.cancel_manual_backup();
-            state.settle_cancelled_operation(&app);
-        }
-        Err(CoreError::DeviceRemoved) => {
-            let cancelled = guard.cancellation.is_cancelled();
-            if let Some(claim) = manual_claim {
-                state.interrupt_manual_backup_claim(claim, scheduled_sources, cancelled);
-            } else if !cancelled {
-                state.interrupt_manual_backup(scheduled_sources);
+            Err(error) => {
+                state.cancel_manual_backup();
+                state.report_failure("backup_run", "background_operation", &error, None, None);
+                state.set_error(&app, error, None);
             }
-            if !cancelled {
-                publish_waiting_for_device(&app, &state, "backup.waiting_for_device");
-            }
-        }
-        Err(error) => {
-            state.cancel_manual_backup();
-            state.report_failure("backup_run", "background_operation", &error, None, None);
-            state.set_error(&app, error, None);
         }
     });
     if let Some(transcription) = transcription {

@@ -19,8 +19,8 @@ use crate::lifecycle::{AppLifecycle, append_lifecycle};
 pub const QUIT_MENU_ID: &str = "quit";
 
 /// How long a quit waits for a cancelled backup to close its ledger run and log lines.
-/// A copy checks cancellation between 1 MiB reads and stops well inside this; a conversion
-/// running in `afconvert` may not, and the quit then proceeds without it.
+/// A copy checks cancellation between 1 MiB reads and a conversion ten times a second, so both
+/// stop well inside this.
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
 const SETTLE_POLL: Duration = Duration::from_millis(50);
 

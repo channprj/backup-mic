@@ -34,7 +34,8 @@ fi
 
 if ! no_matches -n \
   '/bin/(ba)?sh|osascript|AppleScript|Finder|\.arg\("-c"\)|Command::new\([^"/]' \
-  src-tauri/src/platform/macos/audio.rs; then
+  src-tauri/src/platform/macos/audio.rs \
+  src-tauri/src/platform/macos/priority.rs; then
   echo "Apple audio tools must be invoked directly without a shell." >&2
   exit 1
 fi

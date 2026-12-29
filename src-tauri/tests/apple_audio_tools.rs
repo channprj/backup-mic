@@ -1,5 +1,6 @@
 use std::{ffi::OsString, fs, path::Path};
 
+use backup_core::{backup::CancellationToken, error::CoreError};
 use backup_mic_lib::platform::macos::audio::{AppleAudioTools, AudioTools, afconvert_arguments};
 use tempfile::tempdir;
 
@@ -12,7 +13,9 @@ fn production_apple_tools_convert_and_inspect_a_pcm_wav() {
     let tools = AppleAudioTools;
 
     let source = tools.inspect(&wav).unwrap();
-    tools.convert_aac_lc_128k(&wav, &m4a).unwrap();
+    tools
+        .convert_aac_lc_128k(&wav, &m4a, &CancellationToken::default())
+        .unwrap();
     let converted = tools.inspect(&m4a).unwrap();
 
     assert_eq!(source.container, "WAVE");
@@ -25,6 +28,28 @@ fn production_apple_tools_convert_and_inspect_a_pcm_wav() {
     assert_eq!(converted.valid_frames, 48_000);
     assert!(converted.audio_bytes > 0);
     assert!(converted.packets > 0);
+}
+
+#[test]
+fn cancelling_stops_a_conversion_that_is_already_running() {
+    let directory = tempdir().unwrap();
+    let wav = directory.path().join("long.wav");
+    write_pcm_wav(&wav, 48_000, 1, 48_000 * 600);
+    let cancellation = CancellationToken::default();
+    let canceller = cancellation.clone();
+    let cancel_soon = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        canceller.cancel();
+    });
+
+    let result = AppleAudioTools.convert_aac_lc_128k(
+        &wav,
+        &directory.path().join("long.m4a"),
+        &cancellation,
+    );
+
+    cancel_soon.join().unwrap();
+    assert!(matches!(result, Err(CoreError::Cancelled)), "{result:?}");
 }
 
 #[test]

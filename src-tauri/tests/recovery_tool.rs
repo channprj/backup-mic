@@ -62,6 +62,7 @@ impl AudioTools for FakeAudioTools {
         &self,
         _input: &Path,
         output: &Path,
+        _cancellation: &backup_core::backup::CancellationToken,
     ) -> Result<(), backup_core::error::CoreError> {
         if self.fail_conversion {
             return Err(backup_core::error::CoreError::AudioToolFailed);
