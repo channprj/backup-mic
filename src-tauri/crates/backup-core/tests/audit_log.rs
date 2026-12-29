@@ -388,7 +388,8 @@ fn audit_log_refuses_dangling_links_and_special_files() {
     use std::os::unix::fs::symlink;
     use std::os::unix::net::UnixListener;
 
-    let fixture = tempdir().unwrap();
+    // A Unix socket path is limited to about 100 bytes, which the default temporary directory can exceed.
+    let fixture = tempfile::tempdir_in("/tmp").unwrap();
     let log = FileAuditLog::new(fixture.path().join("destination"));
     let path = log.path_for(timestamp());
     fs::create_dir_all(path.parent().unwrap()).unwrap();
