@@ -8,7 +8,6 @@ rust-version = "1.97"
 [dependencies]
 fs2 = "=0.4.3"
 globset = "=0.4.19"
-parking_lot = "=0.12.5"
 regex = "=1.13.1"
 rusqlite = { version = "=0.41.0", features = ["backup", "bundled"] }
 serde = { version = "=1.0.230", features = ["derive"] }
