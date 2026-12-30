@@ -179,12 +179,20 @@ impl Fixture {
     }
 
     fn keep_wav(self) -> Self {
+        self.convert_to_m4a(false);
+        self
+    }
+
+    fn convert_to_m4a(&self, enabled: bool) {
         let preferences = self
             .state
-            .persist_flag(PreferenceFlag::M4aConversion, false, "2026-08-10T00:00:00Z")
+            .persist_flag(
+                PreferenceFlag::M4aConversion,
+                enabled,
+                "2026-08-10T00:00:00Z",
+            )
             .unwrap();
         self.state.apply_persisted_preferences(preferences);
-        self
     }
 
     /// Canonical, as a folder from the folder panel is.
@@ -642,6 +650,44 @@ fn a_folder_that_leaves_during_a_copy_is_the_reason_the_run_gives() {
     fs::rename(fixture.folder("away"), fixture.folder("first")).unwrap();
     assert!(fixture.back_up().deletion_ready);
     assert_eq!(fixture.files_in("first").len(), 2);
+}
+
+#[test]
+fn a_wav_in_an_earlier_folder_that_cannot_be_written_waits_and_holds_up_nothing() {
+    let fixture = Fixture::new().keep_wav();
+    fixture.back_up();
+    let wav = fixture.recordings()[0].artifact.relative_path.clone();
+    fixture.switch_to("second");
+    write_pcm_wav(
+        &fixture
+            .root
+            .path()
+            .join("recorder/RECORD/FOLDER01/REC0002.wav"),
+        23,
+    );
+    fixture.convert_to_m4a(true);
+    let day = Path::new("first").join(wav.parent().unwrap());
+    fixture.set_mode(day.to_str().unwrap(), 0o500);
+
+    for _ in 0..2 {
+        let outcome = fixture.back_up();
+        assert!(!outcome.deletion_ready);
+        let [converted] = &fixture.files_in("second")[..] else {
+            panic!("only the new recording belongs in the current folder");
+        };
+        assert!(converted.ends_with("REC0002.m4a"));
+        assert!(fixture.folder("first").join(&wav).exists());
+    }
+
+    fixture.set_mode(day.to_str().unwrap(), 0o700);
+    assert!(fixture.back_up().deletion_ready);
+    assert!(fixture.recordings().iter().all(|recording| {
+        recording
+            .artifact
+            .relative_path
+            .extension()
+            .is_some_and(|extension| extension == "m4a")
+    }));
 }
 
 /// Makes an earlier folder refuse to be read while its copies are read again, as a pulled disk does.

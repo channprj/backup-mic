@@ -2,8 +2,9 @@
 //! and the volume it is on.
 
 use std::{
-    fs,
-    os::unix::fs::MetadataExt as _,
+    ffi::CString,
+    fs, io,
+    os::unix::{ffi::OsStrExt as _, fs::MetadataExt as _},
     path::{Path, PathBuf},
     ptr,
 };
@@ -121,6 +122,16 @@ pub fn is_icloud_item(path: &Path) -> bool {
             .and_then(|value| value.downcast::<CFBoolean>())
             .is_some_and(bool::from)
     })
+}
+
+/// Whether files can be made in the folder, without making one.
+pub fn check_write_access(folder: &Path) -> io::Result<()> {
+    let path = CString::new(folder.as_os_str().as_bytes())?;
+    // SAFETY: `path` is a NUL-terminated string that outlives the call.
+    if unsafe { libc::access(path.as_ptr(), libc::W_OK | libc::X_OK) } == 0 {
+        return Ok(());
+    }
+    Err(io::Error::last_os_error())
 }
 
 /// Whether a volume with this UUID is mounted, under whatever name.

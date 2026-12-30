@@ -1,9 +1,8 @@
 //! Whether the backup folder can be used, and following it when it moves.
 
-use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
-use std::{ffi::CString, fs, io};
+use std::{fs, io};
 
 use backup_core::backup::available_space;
 use backup_core::destination::{disk_is_away, disk_name_in_path};
@@ -18,7 +17,8 @@ use crate::clock;
 use crate::commands::destination_path_is_allowed;
 use crate::dto::{CloudDto, StorageDto, StorageStatusDto, safe_label};
 use crate::platform::macos::folder::{
-    FolderIdentity, external_volume_name, is_icloud_item, volume_is_mounted, volume_uuid,
+    FolderIdentity, check_write_access, external_volume_name, is_icloud_item, volume_is_mounted,
+    volume_uuid,
 };
 
 use crate::transcription::backup_folder_changed;
@@ -314,6 +314,8 @@ pub(super) fn check_folder(
             // macOS still answers for the metadata of a protected folder whose contents it refuses.
             match fs::read_dir(folder).and_then(|_| check_write_access(folder)) {
                 Ok(()) => return Ok(()),
+                // The folder can be read, and a copy to it says what is wrong.
+                Err(error) if error.raw_os_error() == Some(libc::EROFS) => return Ok(()),
                 Err(error) if refused(&error) => {
                     return Err(CoreError::DestinationPermissionDenied);
                 }
@@ -329,20 +331,6 @@ pub(super) fn check_folder(
     } else {
         CoreError::DestinationFolderMissing
     })
-}
-
-/// A read-only disk passes: its folder can be read, and a copy to it says what is wrong.
-fn check_write_access(folder: &Path) -> io::Result<()> {
-    let path = CString::new(folder.as_os_str().as_bytes())?;
-    // SAFETY: `path` is a NUL-terminated string that outlives the call.
-    if unsafe { libc::access(path.as_ptr(), libc::W_OK | libc::X_OK) } == 0 {
-        return Ok(());
-    }
-    let error = io::Error::last_os_error();
-    if error.raw_os_error() == Some(libc::EROFS) {
-        return Ok(());
-    }
-    Err(error)
 }
 
 fn is_in_trash(folder: &Path) -> bool {
