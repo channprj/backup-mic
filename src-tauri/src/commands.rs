@@ -363,7 +363,10 @@ pub fn open_privacy_settings(
 }
 
 #[tauri::command]
-pub fn open_destination(app: AppHandle, state: State<'_, AppState>) -> Result<(), PublicError> {
+pub async fn open_destination(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), PublicError> {
     Reported::new(state.inner(), "open_destination")
         .at("folder_check", state.check_destination())?;
     let destination = state.destination();
@@ -499,7 +502,7 @@ pub async fn complete_initial_setup(
 }
 
 #[tauri::command]
-pub fn open_logs(app: AppHandle, state: State<'_, AppState>) -> Result<(), PublicError> {
+pub async fn open_logs(app: AppHandle, state: State<'_, AppState>) -> Result<(), PublicError> {
     let report = Reported::new(state.inner(), "open_logs");
     let logs = report.at("log_resolution", state.log_directory(clock::local_now()))?;
     app.opener()
@@ -793,6 +796,15 @@ mod tests {
         ] {
             assert!(!serialized.contains(forbidden));
         }
+    }
+
+    /// Tauri runs a command that is not async on the main thread, where a network share that does
+    /// not answer would freeze every window.
+    #[test]
+    fn commands_that_look_at_the_backup_folder_are_async() {
+        fn assert_async<'a, F: Future>(_: fn(AppHandle, State<'a, AppState>) -> F) {}
+        assert_async(open_destination);
+        assert_async(open_logs);
     }
 
     #[tokio::test]
