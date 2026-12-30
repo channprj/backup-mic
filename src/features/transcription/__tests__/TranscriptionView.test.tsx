@@ -44,7 +44,7 @@ const fresh: TranscriptionSnapshot = {
   error: null,
 };
 
-/** The server model, with its key and its queue in the given state. */
+/** The server model with a key entered by hand, and its key and queue in the given state. */
 function onServer(
   key: TranscriptionSnapshot["server_model"]["key"],
   change: Partial<TranscriptionSnapshot> = {},
@@ -53,10 +53,36 @@ function onServer(
   return {
     ...fresh,
     selected_model: { source: "server", id, label, file_display: null, ready: key === "saved" },
-    server_model: { ...fresh.server_model, key },
+    server_model: { ...fresh.server_model, key, account: null },
     ...change,
   };
 }
+
+/** A model on this Mac besides Whisper, without a server connection. */
+function onThisMac(
+  source: "tiny_asr" | "cohere",
+  installed = true,
+  change: Partial<TranscriptionSnapshot> = {},
+): TranscriptionSnapshot {
+  const model = fresh.local_models[source === "tiny_asr" ? 0 : 1];
+  return {
+    ...fresh,
+    local_models: fresh.local_models.map((other) =>
+      other === model ? { ...other, installed } : other,
+    ),
+    selected_model: {
+      source,
+      id: model.id,
+      label: model.label,
+      file_display: null,
+      ready: installed,
+    },
+    server_model: { ...fresh.server_model, key: "missing", account: null },
+    ...change,
+  };
+}
+
+const enterKey = () => fireEvent.click(screen.getByRole("button", { name: "API 키 직접 입력" }));
 
 const testKey = "a".repeat(24);
 
@@ -93,6 +119,13 @@ function renderView(snapshot: TranscriptionSnapshot = fresh) {
         ),
       ),
     selectServerModel: vi.fn().mockResolvedValue(snapshot),
+    selectLocalModel: vi.fn().mockResolvedValue(snapshot),
+    signInToServer: vi.fn().mockResolvedValue(
+      next(snapshot, { server_model: { ...snapshot.server_model, signing_in: true } }),
+    ),
+    cancelServerSignIn: vi.fn().mockResolvedValue(
+      next(snapshot, { server_model: { ...snapshot.server_model, signing_in: false } }),
+    ),
     saveServerKey: vi.fn().mockResolvedValue(
       next(snapshot, { server_model: { ...snapshot.server_model, key: "saved" } }),
     ),
@@ -104,8 +137,8 @@ function renderView(snapshot: TranscriptionSnapshot = fresh) {
     chooseTranscriptionFolder: vi.fn().mockResolvedValue(snapshot),
     resetTranscriptionFolder: vi.fn().mockResolvedValue(snapshot),
     openTranscriptionFolder: vi.fn().mockResolvedValue(undefined),
-    downloadWhisperModel: vi.fn().mockResolvedValue(snapshot),
-    cancelWhisperModelDownload: vi.fn().mockResolvedValue(snapshot),
+    downloadModel: vi.fn().mockResolvedValue(snapshot),
+    cancelModelDownload: vi.fn().mockResolvedValue(snapshot),
     transcribeNow: vi.fn().mockResolvedValue(snapshot),
     cancelTranscription: vi.fn().mockResolvedValue(snapshot),
   };
@@ -127,13 +160,13 @@ describe("TranscriptionView", () => {
     expect(
       screen.getByRole("radio", { name: "Medium" }),
     ).toBeChecked();
-    expect(screen.getByText(/다운로드 필요$/)).toBeInTheDocument();
+    expect(screen.getByText("Whisper · 1.5 GB · 다국어 · 다운로드 필요")).toBeInTheDocument();
     expect(
       screen.getByText("~/Documents/Backup Mic/transcripts"),
     ).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Medium 다운로드" }));
-    expect(actions.downloadWhisperModel).toHaveBeenCalledWith("medium");
+    expect(actions.downloadModel).toHaveBeenCalledWith("medium");
   });
 
   it("selects another catalog model", () => {
@@ -142,7 +175,7 @@ describe("TranscriptionView", () => {
       screen.queryByRole("radio", { name: "Large v3 Turbo" }),
       "sizes nobody asked for stay folded",
     ).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: /^다른 모델 \d+개 보기$/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^다른 Whisper 모델 \d+개 보기$/ }));
     fireEvent.click(screen.getByRole("radio", { name: "Large v3 Turbo" }));
     expect(actions.selectWhisperModel).toHaveBeenCalledWith("large-v3-turbo");
   });
@@ -154,7 +187,7 @@ describe("TranscriptionView", () => {
         selected_model: { ...fresh.selected_model, id: "small", label: "Small" },
       }),
     );
-    fireEvent.click(screen.getByRole("button", { name: /^다른 모델 \d+개 보기$/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^다른 Whisper 모델 \d+개 보기$/ }));
     const small = screen.getByRole("radio", { name: "Small" });
     small.focus();
     fireEvent.click(small);
@@ -461,7 +494,7 @@ describe("TranscriptionView", () => {
       "녹음을 전사용으로 읽지 못했습니다",
     );
 
-    fireEvent.click(screen.getByRole("button", { name: /^다른 모델/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^다른 Whisper 모델/ }));
     expect(
       screen.getByRole("button", { name: "Large v3 다운로드" }),
       "one download runs at a time",
@@ -469,7 +502,7 @@ describe("TranscriptionView", () => {
     fireEvent.click(
       screen.getByRole("button", { name: "Large v3 Turbo 다운로드 중단" }),
     );
-    expect(actions.cancelWhisperModelDownload).toHaveBeenCalledOnce();
+    expect(actions.cancelModelDownload).toHaveBeenCalledOnce();
     fireEvent.click(screen.getByRole("button", { name: "중단" }));
     expect(actions.cancelTranscription).toHaveBeenCalledOnce();
   });
@@ -498,22 +531,21 @@ describe("TranscriptionView", () => {
     expect(screen.getByText(/이 Mac의 Whisper로 전사합니다/)).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "Whisper 옵션" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "파일 선택…" })).toBeInTheDocument();
-    expect(screen.queryByText("API 키")).not.toBeInTheDocument();
     whisper.unmount();
 
     renderView(onServer("saved"));
     expect(screen.getByText(/transcribe\.chann\.dev로 보내 전사합니다/)).toBeInTheDocument();
-    expect(screen.getByRole("radio", { name: "Cohere Transcribe 2, 기본값" })).toBeChecked();
+    expect(screen.getByRole("radio", { name: "Cohere Transcribe 2, 서버" })).toBeChecked();
     expect(screen.queryByRole("heading", { name: "Whisper 옵션" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "파일 선택…" })).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Whisper 모델과 폴더 더 보기" }));
+    fireEvent.click(screen.getByRole("button", { name: "Whisper 모델과 모델 폴더 보기" }));
     expect(screen.getByRole("button", { name: "파일 선택…" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "모델 폴더 변경" })).toBeInTheDocument();
   });
 
   it("selects the server model", () => {
     const { actions } = renderView();
-    fireEvent.click(screen.getByRole("radio", { name: "Cohere Transcribe 2, 기본값" }));
+    fireEvent.click(screen.getByRole("radio", { name: "Cohere Transcribe 2, 서버" }));
     expect(actions.selectServerModel).toHaveBeenCalledOnce();
     expect(actions.selectWhisperModel).not.toHaveBeenCalled();
   });
@@ -526,6 +558,7 @@ describe("TranscriptionView", () => {
         finish = resolve;
       }),
     );
+    enterKey();
     const input = screen.getByLabelText("API 키");
     expect(input).toHaveAttribute("type", "password");
     expect(screen.getByRole("button", { name: "저장" })).toBeDisabled();
@@ -546,6 +579,7 @@ describe("TranscriptionView", () => {
 
   it("does not send text that cannot be a key", () => {
     const { actions } = renderView(onServer("missing"));
+    enterKey();
     const input = screen.getByLabelText("API 키");
     fireEvent.change(input, { target: { value: "too short" } });
     fireEvent.click(screen.getByRole("button", { name: "저장" }));
@@ -559,8 +593,9 @@ describe("TranscriptionView", () => {
 
   it("asks for a new key when the server rejected the saved one and keeps a refused entry", async () => {
     const { actions } = renderView(onServer("rejected"));
-    expect(screen.getByText(/서버가 키를 거부했습니다/)).toBeInTheDocument();
+    expect(screen.getByText("서버가 저장된 키를 거부했습니다.")).toBeInTheDocument();
     actions.saveServerKey.mockRejectedValueOnce({ message_code: "server_key_rejected" });
+    enterKey();
     const input = screen.getByLabelText("API 키");
     fireEvent.change(input, { target: { value: testKey } });
     fireEvent.click(screen.getByRole("button", { name: "저장" }));
@@ -573,6 +608,7 @@ describe("TranscriptionView", () => {
 
   it("keeps a key being typed in view while the old one is tried again", () => {
     const view = renderView(onServer("rejected"));
+    enterKey();
     fireEvent.change(screen.getByLabelText("API 키"), { target: { value: testKey } });
     view.update(next(onServer("saved"), {}));
     expect(screen.getByLabelText("API 키")).toHaveValue(testKey);
@@ -600,14 +636,14 @@ describe("TranscriptionView", () => {
 
   it("deletes a key only after asking", async () => {
     const { actions } = renderView(onServer("saved"));
+    actions.deleteServerKey.mockResolvedValue(next(onServer("missing"), {}));
     fireEvent.click(screen.getByRole("button", { name: "API 키 삭제" }));
     expect(screen.getByRole("alertdialog")).toHaveTextContent("전사가 멈춥니다");
     expect(actions.deleteServerKey).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "키 삭제" }));
     expect(actions.deleteServerKey).toHaveBeenCalledOnce();
-    const input = await screen.findByLabelText("API 키");
-    expect(input).toHaveValue("");
-    await waitFor(() => expect(input).toHaveFocus());
+    const signIn = await screen.findByRole("button", { name: "Google 계정으로 로그인" });
+    await waitFor(() => expect(signIn).toHaveFocus());
   });
 
   it("says what the queue waits for", () => {
@@ -616,25 +652,25 @@ describe("TranscriptionView", () => {
     const noKey = renderView(
       onServer("missing", { enabled: true, job: { ...job, phase: "waiting_for_key" } }),
     );
-    expect(screen.getByText("API 키를 저장하면 녹음 3개를 전사합니다")).toBeInTheDocument();
+    expect(screen.getByText("서버에 연결하면 녹음 3개를 전사합니다")).toBeInTheDocument();
     expect(run(), "the Keychain may be readable by now").toBeEnabled();
     noKey.unmount();
 
     const idle = renderView(onServer("missing", { enabled: true, job: fresh.job }));
-    expect(screen.getByText("API 키를 저장하면 새 녹음을 전사합니다")).toBeInTheDocument();
+    expect(screen.getByText("서버에 연결하면 새 녹음을 전사합니다")).toBeInTheDocument();
     idle.unmount();
 
     const rejected = renderView(
       onServer("rejected", { enabled: true, job: { ...job, phase: "waiting_for_key" } }),
     );
-    expect(screen.getByText("새 API 키를 저장하면 녹음 3개를 전사합니다")).toBeInTheDocument();
+    expect(screen.getByText("서버에 다시 연결하면 녹음 3개를 전사합니다")).toBeInTheDocument();
     expect(run(), "a rejected key can be tried again").toBeEnabled();
     rejected.unmount();
 
     const asking = renderView(
       onServer("saved", { enabled: true, job: { ...job, phase: "waiting_for_key" } }),
     );
-    expect(screen.getByText("API 키를 확인하고 있습니다")).toBeInTheDocument();
+    expect(screen.getByText("서버 연결을 확인하고 있습니다")).toBeInTheDocument();
     asking.unmount();
 
     const { actions } = renderView(
@@ -666,5 +702,181 @@ describe("TranscriptionView", () => {
         expect.objectContaining({ whisper: { ...fresh.whisper, language: "ko", beam_size: 5 } }),
       ),
     );
+  });
+
+  it("lists every model with where it transcribes and what it needs, in one order", () => {
+    renderView(onThisMac("tiny_asr", true, { local_models: fixture.local_models }));
+    const radios = within(screen.getByRole("radiogroup", { name: "전사 모델" })).getAllByRole(
+      "radio",
+    );
+    expect(radios.map((radio) => radio.getAttribute("aria-label"))).toEqual([
+      "TinyASR, 이 Mac에서만",
+      "Cohere Transcribe 2, 이 Mac에서만",
+      "Cohere Transcribe 2, 서버",
+    ]);
+    expect(radios[0]).toBeChecked();
+    expect(radios[0]).toHaveAccessibleDescription("기본 모델 · 바로 사용 · 6개 언어");
+    expect(radios[1]).toHaveAccessibleDescription(
+      /^더 정확함 · 14개 언어 · 1\.4\sGB 다운로드 필요$/,
+    );
+    expect(radios[2]).toHaveAccessibleDescription(/^녹음을 transcribe\.chann\.dev로 보냄/);
+    expect(screen.getByText(/이 Mac의 TinyASR로 전사합니다/)).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "Whisper 옵션" })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Whisper 모델과 모델 폴더 보기" }));
+    expect(screen.getByRole("radio", { name: "Medium" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "파일 선택…" })).toBeInTheDocument();
+  });
+
+  it("selects a model on this Mac with its own command", () => {
+    const { actions } = renderView();
+    fireEvent.click(screen.getByRole("radio", { name: "TinyASR, 이 Mac에서만" }));
+    expect(actions.selectLocalModel).toHaveBeenCalledWith("tiny-asr");
+    expect(actions.selectWhisperModel).not.toHaveBeenCalled();
+    expect(actions.selectServerModel).not.toHaveBeenCalled();
+  });
+
+  it("downloads the Cohere model with the progress and stop button every model has", () => {
+    const needed = onThisMac("cohere", false);
+    const { actions, update } = renderView(needed);
+    fireEvent.click(screen.getByRole("button", { name: "Cohere Transcribe 2 다운로드" }));
+    expect(actions.downloadModel).toHaveBeenCalledWith("cohere-transcribe-2-q4");
+
+    update(
+      next(needed, {
+        download: {
+          model_id: "cohere-transcribe-2-q4",
+          received_bytes: 702_355_648,
+          total_bytes: 1_404_711_296,
+        },
+      }),
+    );
+    expect(
+      screen.getByRole("progressbar", { name: "Cohere Transcribe 2 다운로드 50%" }),
+    ).toBeInTheDocument();
+    expect(screen.getByText("702 MB / 1.4 GB · 50%")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Cohere Transcribe 2 다운로드 중단" })).toBeVisible();
+
+    update({ ...onThisMac("cohere"), revision: needed.revision + 2 });
+    expect(screen.getByText("더 정확함 · 14개 언어 · 1.4 GB")).toBeInTheDocument();
+    expect(screen.getByText("설치됨")).toBeInTheDocument();
+  });
+
+  it("says that the built-in model's files are gone", () => {
+    renderView(
+      onThisMac("tiny_asr", false, {
+        error: { ...fixture.error!, message_code: "bundled_model_unavailable" },
+      }),
+    );
+    expect(screen.getByText("파일 없음")).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent("내장 모델을 찾을 수 없습니다");
+  });
+
+  it("offers only the languages of the selected model and detects any other", () => {
+    const options = () =>
+      within(screen.getByRole("combobox", { name: "언어" }))
+        .getAllByRole("option")
+        .map((option) => option.getAttribute("value"));
+    const tiny = renderView(
+      onThisMac("tiny_asr", true, { whisper: { ...fresh.whisper, language: "fr" } }),
+    );
+    expect(options()).toEqual(["auto", "ko", "en", "ja", "zh", "ru", "uk"]);
+    expect(screen.getByRole("combobox", { name: "언어" })).toHaveValue("auto");
+    expect(screen.getByRole("combobox", { name: "언어" })).toHaveAccessibleDescription(
+      "고른 언어(프랑스어)는 이 모델이 지원하지 않아 자동으로 감지합니다.",
+    );
+    tiny.unmount();
+
+    const cohere = renderView(
+      onThisMac("cohere", true, { whisper: { ...fresh.whisper, language: "fr" } }),
+    );
+    expect(options()).toHaveLength(15);
+    expect(screen.getByRole("combobox", { name: "언어" })).toHaveValue("fr");
+    cohere.unmount();
+
+    renderView({ ...fresh, whisper: { ...fresh.whisper, language: "th" } });
+    expect(screen.getByRole("combobox", { name: "언어" })).toHaveValue("th");
+  });
+
+  it("signs in with Google in one button that keeps the focus until it is connected", async () => {
+    const start = onThisMac("tiny_asr");
+    const { actions, update } = renderView(start);
+    const button = screen.getByRole("button", { name: "Google 계정으로 로그인" });
+    expect(screen.getByText("로그인하면 녹음을 서버로 보냅니다.")).toBeInTheDocument();
+    button.focus();
+    fireEvent.click(button);
+    expect(actions.signInToServer).toHaveBeenCalledOnce();
+    expect(await screen.findByText("브라우저에서 로그인을 마쳐 주세요")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "로그인 취소" }), { detail: 2 });
+    expect(actions.cancelServerSignIn, "a double click does not cancel").not.toHaveBeenCalled();
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "로그인 취소" })).toHaveFocus(),
+    );
+
+    const { id, label } = start.server_model;
+    update({
+      ...start,
+      revision: start.revision + 2,
+      selected_model: { source: "server", id, label, file_display: null, ready: true },
+      server_model: { ...start.server_model, key: "saved", account: "person@example.com" },
+    });
+    expect(screen.getByText("person@example.com")).toBeInTheDocument();
+    expect(screen.getByRole("radio", { name: "Cohere Transcribe 2, 서버" })).toBeChecked();
+    expect(screen.getByRole("button", { name: "연결 해제" })).toHaveFocus();
+    expect(screen.queryByRole("button", { name: "API 키 직접 입력" })).not.toBeInTheDocument();
+  });
+
+  it("cancels a sign-in and offers it again", async () => {
+    const start = onThisMac("tiny_asr");
+    const { actions } = renderView({
+      ...start,
+      server_model: { ...start.server_model, signing_in: true },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "로그인 취소" }));
+    expect(actions.cancelServerSignIn).toHaveBeenCalledOnce();
+    expect(
+      await screen.findByRole("button", { name: "Google 계정으로 로그인" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("explains how a sign-in ended", () => {
+    for (const [message_code, title] of [
+      ["server_sign_in_pending", "사용 승인을 기다리는 계정입니다"],
+      ["server_sign_in_blocked", "이 계정으로는 서버를 쓸 수 없습니다"],
+      ["server_sign_in_timed_out", "로그인 시간이 지났습니다"],
+      ["server_sign_in_failed", "로그인하지 못했습니다"],
+    ]) {
+      const view = renderView(
+        onThisMac("tiny_asr", true, { error: { ...fixture.error!, message_code } }),
+      );
+      expect(screen.getByRole("alert")).toHaveTextContent(title);
+      expect(screen.getByRole("button", { name: "Google 계정으로 로그인" })).toBeEnabled();
+      view.unmount();
+    }
+  });
+
+  it("disconnects the account only after asking, and says what stops", async () => {
+    const connected = onServer("saved");
+    const account = { ...connected.server_model, account: "person@example.com" };
+    const { actions, unmount } = renderView({ ...connected, server_model: account });
+    fireEvent.click(screen.getByRole("button", { name: "연결 해제" }));
+    const dialog = screen.getByRole("alertdialog", { name: "서버 연결을 해제할까요?" });
+    expect(dialog).toHaveTextContent("전사가 멈춥니다");
+    expect(actions.deleteServerKey).not.toHaveBeenCalled();
+    fireEvent.click(within(dialog).getByRole("button", { name: "연결 해제" }));
+    expect(actions.deleteServerKey).toHaveBeenCalledOnce();
+    unmount();
+
+    renderView(onThisMac("tiny_asr", true, { server_model: account }));
+    fireEvent.click(screen.getByRole("button", { name: "연결 해제" }));
+    expect(screen.getByRole("alertdialog")).not.toHaveTextContent("전사가 멈춥니다");
+  });
+
+  it("offers signing in again when the server rejected the key", () => {
+    const { actions } = renderView(onServer("rejected"));
+    expect(screen.getByText("다시 로그인해 주세요")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Google 계정으로 로그인" }));
+    expect(actions.signInToServer).toHaveBeenCalledOnce();
   });
 });

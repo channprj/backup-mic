@@ -56,6 +56,32 @@ describe("transcription contracts", () => {
     }
   });
 
+  test("reads the models on this Mac and the account, and nothing else about either", () => {
+    const { local_models, server_model } = transcriptionFixture;
+    const accepts = (change: object) =>
+      transcriptionSnapshotSchema.safeParse({ ...transcriptionFixture, ...change }).success;
+    for (const source of ["tiny_asr", "cohere"]) {
+      expect(
+        accepts({
+          selected_model: {
+            source,
+            id: "tiny-asr",
+            label: "TinyASR",
+            file_display: null,
+            ready: true,
+          },
+        }),
+      ).toBe(true);
+    }
+    expect(accepts({ server_model: { ...server_model, account: null, signing_in: true } })).toBe(
+      true,
+    );
+    expect(accepts({ local_models: [{ ...local_models[0], languages: [] }] })).toBe(false);
+    expect(accepts({ local_models: [{ ...local_models[0], file_path: "x" }] })).toBe(false);
+    expect(accepts({ server_model: { ...server_model, account: "" } })).toBe(false);
+    expect(accepts({ server_model: { ...server_model, sign_in_url: "x" } })).toBe(false);
+  });
+
   test("never sends text that cannot be a key", () => {
     for (const refused of ["", "a".repeat(19), "a".repeat(201), `${"a".repeat(20)}\n`, "a b".repeat(9)]) {
       expect(() => saveServerKey(refused), JSON.stringify(refused)).toThrow("pattern");

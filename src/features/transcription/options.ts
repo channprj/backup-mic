@@ -28,17 +28,23 @@ export const languageChoices: ReadonlyArray<{ value: string; label: string }> = 
   { value: "nl", label: "네덜란드어" },
   { value: "pl", label: "폴란드어" },
   { value: "uk", label: "우크라이나어" },
+  { value: "el", label: "그리스어" },
 ];
 
 /** The languages the server can be told to expect; it ignores any other. */
-const serverLanguages: ReadonlySet<string> = new Set([
+export const serverLanguages: ReadonlyArray<string> = [
   "ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh",
-]);
+];
 
-export const isServerLanguage = (language: string) =>
-  language === "auto" || serverLanguages.has(language);
+/** What the selected model can be told to expect besides detecting it, or null for any language. */
+export function modelLanguages(snapshot: TranscriptionSnapshot): ReadonlyArray<string> | null {
+  const { source, id } = snapshot.selected_model;
+  if (source === "server") return serverLanguages;
+  return snapshot.local_models.find((model) => model.id === id)?.languages ?? null;
+}
 
-export const serverLanguageChoices = languageChoices.filter(({ value }) => isServerLanguage(value));
+export const isWhisper = ({ selected_model: { source } }: TranscriptionSnapshot) =>
+  source === "catalog" || source === "custom";
 
 /** Translation targets: the same languages, without automatic detection. */
 export const translationLanguageChoices = languageChoices.filter(
@@ -100,6 +106,9 @@ export const defaultWhisperOptions: TranscriptionSnapshot["whisper"] = {
   condition_on_previous_text: false,
 };
 
+/** Cohere Transcribe 2 as it runs on this Mac. */
+export const cohereModelId = "cohere-transcribe-2-q4";
+
 /** The Whisper model suggested to most people. */
 export const suggestedModelId = "medium";
 
@@ -110,7 +119,8 @@ export const lightModelId = "large-v3-turbo-q5_0";
 export function jobSummary(snapshot: TranscriptionSnapshot) {
   const { job, selected_model, server_model } = snapshot;
   if (!snapshot.enabled) return "전사가 꺼져 있습니다";
-  const newKey = server_model.key === "rejected" ? "새 API 키" : "API 키";
+  const connected =
+    server_model.key === "rejected" ? "서버에 다시 연결하면" : "서버에 연결하면";
   switch (job.phase) {
     case "transcribing":
       return `${job.current_item ?? "녹음"} 전사 중`;
@@ -120,13 +130,13 @@ export function jobSummary(snapshot: TranscriptionSnapshot) {
       return "백업이 끝나면 전사를 이어갑니다";
     case "waiting_for_key":
       // The key was saved or is tried again, and the server has not answered yet.
-      if (server_model.key === "saved") return "API 키를 확인하고 있습니다";
-      return `${newKey}를 저장하면 녹음 ${job.queued_count}개를 전사합니다`;
+      if (server_model.key === "saved") return "서버 연결을 확인하고 있습니다";
+      return `${connected} 녹음 ${job.queued_count}개를 전사합니다`;
     case "waiting_for_server":
       return `서버를 쓸 수 있게 되면 녹음 ${job.queued_count}개를 전사합니다`;
     case "idle":
       return selected_model.source === "server" && !selected_model.ready
-        ? `${newKey}를 저장하면 새 녹음을 전사합니다`
+        ? `${connected} 새 녹음을 전사합니다`
         : "새 녹음이 백업되면 전사합니다";
   }
 }
