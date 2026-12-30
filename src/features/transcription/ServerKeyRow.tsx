@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Trash2Icon } from "lucide-react";
 import {
   AlertDialog,
@@ -31,11 +31,23 @@ export function ServerKeyRow({
   const [draft, setDraft] = useState("");
   const [malformed, setMalformed] = useState(false);
   const [replacing, setReplacing] = useState(false);
+  const replaceButton = useRef<HTMLButtonElement>(null);
+  const input = useRef<HTMLInputElement>(null);
+  const moveFocus = useRef(false);
+
+  // The control that was pressed leaves with its row, and focus would go with it. Only then: a
+  // refusal reported by the queue must not take focus from whatever the user is doing.
+  useEffect(() => {
+    if (!moveFocus.current || pending) return;
+    moveFocus.current = false;
+    (replaceButton.current ?? input.current)?.focus();
+  });
 
   function closeForm() {
     setDraft("");
     setMalformed(false);
     setReplacing(false);
+    moveFocus.current = true;
   }
 
   async function save() {
@@ -47,12 +59,14 @@ export function ServerKeyRow({
     }
   }
 
-  // Indented to line up with the name of the model it belongs to.
-  if (keyState === "saved" && !replacing) {
+  // Indented to line up with the name of the model it belongs to. A key being typed stays in view
+  // while the old one is tried again.
+  if (keyState === "saved" && !replacing && draft === "") {
     return (
       <div className={`pl-7 ${enter}`}>
         <SettingField label="API 키" description="이 Mac의 키체인에 저장되어 있습니다.">
           <Button
+            ref={replaceButton}
             variant="outline"
             size="sm"
             aria-label="API 키 교체"
@@ -80,7 +94,10 @@ export function ServerKeyRow({
                 <AlertDialogCancel>취소</AlertDialogCancel>
                 <AlertDialogAction
                   variant="destructive"
-                  onClick={() => void persistence.deleteServerKey()}
+                  onClick={() => {
+                    moveFocus.current = true;
+                    void persistence.deleteServerKey();
+                  }}
                 >
                   키 삭제
                 </AlertDialogAction>
@@ -110,6 +127,7 @@ export function ServerKeyRow({
           <FieldLabel htmlFor="server-key">{replacing ? "새 API 키" : "API 키"}</FieldLabel>
           <div className="flex items-center gap-2">
             <Input
+              ref={input}
               id="server-key"
               type="password"
               autoComplete="off"
@@ -124,7 +142,15 @@ export function ServerKeyRow({
               }}
             />
             {keyState === "saved" ? (
-              <Button type="button" variant="ghost" disabled={pending} onClick={closeForm}>
+              <Button
+                type="button"
+                variant="ghost"
+                disabled={pending}
+                onClick={() => {
+                  closeForm();
+                  persistence.clearError();
+                }}
+              >
                 취소
               </Button>
             ) : null}

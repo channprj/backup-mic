@@ -108,8 +108,9 @@ export const lightModelId = "large-v3-turbo-q5_0";
 
 /** One line describing what the queue is doing. */
 export function jobSummary(snapshot: TranscriptionSnapshot) {
-  const { job } = snapshot;
+  const { job, selected_model, server_model } = snapshot;
   if (!snapshot.enabled) return "전사가 꺼져 있습니다";
+  const newKey = server_model.key === "rejected" ? "새 API 키" : "API 키";
   switch (job.phase) {
     case "transcribing":
       return `${job.current_item ?? "녹음"} 전사 중`;
@@ -118,10 +119,14 @@ export function jobSummary(snapshot: TranscriptionSnapshot) {
     case "waiting_for_backup":
       return "백업이 끝나면 전사를 이어갑니다";
     case "waiting_for_key":
-      return `${snapshot.server_model.key === "rejected" ? "새 " : ""}API 키를 저장하면 녹음 ${job.queued_count}개를 전사합니다`;
+      // The key was saved or is tried again, and the server has not answered yet.
+      if (server_model.key === "saved") return "API 키를 확인하고 있습니다";
+      return `${newKey}를 저장하면 녹음 ${job.queued_count}개를 전사합니다`;
     case "waiting_for_server":
-      return `서버에 연결되면 녹음 ${job.queued_count}개를 전사합니다`;
+      return `서버를 쓸 수 있게 되면 녹음 ${job.queued_count}개를 전사합니다`;
     case "idle":
-      return "새 녹음이 백업되면 전사합니다";
+      return selected_model.source === "server" && !selected_model.ready
+        ? `${newKey}를 저장하면 새 녹음을 전사합니다`
+        : "새 녹음이 백업되면 전사합니다";
   }
 }

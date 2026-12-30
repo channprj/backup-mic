@@ -237,8 +237,6 @@ function JobRow({
 }) {
   const { job } = view;
   const transcribing = job.phase === "transcribing";
-  // A rejected key can be tried again, but without one there is nothing to try.
-  const keyMissing = job.phase === "waiting_for_key" && view.server_model.key === "missing";
   // Decoding and loading the model come first and can take minutes on a busy Mac.
   const preparing = job.percent === 0;
   const lastCompleted = formatTime(job.last_completed_at);
@@ -272,11 +270,7 @@ function JobRow({
             </Button>
           </>
         ) : (
-          <Button
-            variant="outline"
-            disabled={pending || !view.enabled || keyMissing}
-            onClick={onRun}
-          >
+          <Button variant="outline" disabled={pending || !view.enabled} onClick={onRun}>
             {pending ? <Spinner /> : <PlayIcon />}
             지금 전사
           </Button>

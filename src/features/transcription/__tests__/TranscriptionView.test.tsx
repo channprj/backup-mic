@@ -109,9 +109,12 @@ function renderView(snapshot: TranscriptionSnapshot = fresh) {
     transcribeNow: vi.fn().mockResolvedValue(snapshot),
     cancelTranscription: vi.fn().mockResolvedValue(snapshot),
   };
+  const view = render(<TranscriptionView snapshot={snapshot} actions={actions} />);
   return {
     actions,
-    ...render(<TranscriptionView snapshot={snapshot} actions={actions} />),
+    update: (changed: TranscriptionSnapshot) =>
+      view.rerender(<TranscriptionView snapshot={changed} actions={actions} />),
+    ...view,
   };
 }
 
@@ -535,7 +538,9 @@ describe("TranscriptionView", () => {
     finish(next(onServer("saved"), {}));
     expect(await screen.findByText("이 Mac의 키체인에 저장되어 있습니다.")).toBeInTheDocument();
     expect(input).not.toBeInTheDocument();
-    fireEvent.click(await screen.findByRole("button", { name: "API 키 교체" }));
+    const replace = await screen.findByRole("button", { name: "API 키 교체" });
+    expect(replace).toHaveFocus();
+    fireEvent.click(replace);
     expect(screen.getByLabelText("새 API 키")).toHaveValue("");
   });
 
@@ -566,12 +571,24 @@ describe("TranscriptionView", () => {
     expect(input).toHaveValue(testKey);
   });
 
+  it("keeps a key being typed in view while the old one is tried again", () => {
+    const view = renderView(onServer("rejected"));
+    fireEvent.change(screen.getByLabelText("API 키"), { target: { value: testKey } });
+    view.update(next(onServer("saved"), {}));
+    expect(screen.getByLabelText("API 키")).toHaveValue(testKey);
+    fireEvent.click(screen.getByRole("button", { name: "취소" }));
+    expect(screen.getByRole("button", { name: "API 키 교체" })).toHaveFocus();
+  });
+
   it("replaces a saved key, or leaves it alone", async () => {
     const { actions } = renderView(onServer("saved"));
     fireEvent.click(screen.getByRole("button", { name: "API 키 교체" }));
     fireEvent.change(screen.getByLabelText("새 API 키"), { target: { value: testKey } });
+    actions.saveServerKey.mockRejectedValueOnce({ message_code: "server_key_rejected" });
+    fireEvent.click(screen.getByRole("button", { name: "저장" }));
+    expect(await screen.findByRole("alert")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "취소" }));
-    expect(actions.saveServerKey).not.toHaveBeenCalled();
+    expect(screen.queryByRole("alert"), "the old key still works").not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "API 키 교체" }));
     expect(screen.getByLabelText("새 API 키")).toHaveValue("");
@@ -588,7 +605,9 @@ describe("TranscriptionView", () => {
     expect(actions.deleteServerKey).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "키 삭제" }));
     expect(actions.deleteServerKey).toHaveBeenCalledOnce();
-    expect(await screen.findByLabelText("API 키")).toHaveValue("");
+    const input = await screen.findByLabelText("API 키");
+    expect(input).toHaveValue("");
+    await waitFor(() => expect(input).toHaveFocus());
   });
 
   it("says what the queue waits for", () => {
@@ -598,8 +617,12 @@ describe("TranscriptionView", () => {
       onServer("missing", { enabled: true, job: { ...job, phase: "waiting_for_key" } }),
     );
     expect(screen.getByText("API 키를 저장하면 녹음 3개를 전사합니다")).toBeInTheDocument();
-    expect(run()).toBeDisabled();
+    expect(run(), "the Keychain may be readable by now").toBeEnabled();
     noKey.unmount();
+
+    const idle = renderView(onServer("missing", { enabled: true, job: fresh.job }));
+    expect(screen.getByText("API 키를 저장하면 새 녹음을 전사합니다")).toBeInTheDocument();
+    idle.unmount();
 
     const rejected = renderView(
       onServer("rejected", { enabled: true, job: { ...job, phase: "waiting_for_key" } }),
@@ -608,10 +631,16 @@ describe("TranscriptionView", () => {
     expect(run(), "a rejected key can be tried again").toBeEnabled();
     rejected.unmount();
 
+    const asking = renderView(
+      onServer("saved", { enabled: true, job: { ...job, phase: "waiting_for_key" } }),
+    );
+    expect(screen.getByText("API 키를 확인하고 있습니다")).toBeInTheDocument();
+    asking.unmount();
+
     const { actions } = renderView(
       onServer("saved", { enabled: true, job: { ...job, phase: "waiting_for_server" } }),
     );
-    expect(screen.getByText("서버에 연결되면 녹음 3개를 전사합니다")).toBeInTheDocument();
+    expect(screen.getByText("서버를 쓸 수 있게 되면 녹음 3개를 전사합니다")).toBeInTheDocument();
     fireEvent.click(run());
     expect(actions.transcribeNow).toHaveBeenCalledOnce();
   });

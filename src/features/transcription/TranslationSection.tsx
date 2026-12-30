@@ -45,7 +45,7 @@ export function TranslationSection({
       <SettingChoiceRow
         id="translation-language"
         label="번역 언어"
-        description="녹음이 이미 이 언어이면 모델에 보내지 않고 그대로 저장합니다."
+        description="녹음이 이 언어로 확인되면 번역하지 않고 그대로 저장합니다. 서버로 전사할 때는 언어를 직접 골라야 확인됩니다."
         value={translation.target_language}
         choices={translationLanguageChoices}
         {...row("target_language")}
