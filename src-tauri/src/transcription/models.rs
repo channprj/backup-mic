@@ -1,7 +1,7 @@
-//! Where whisper models live on disk, and fetching a catalog model into place.
+//! Where models live on disk, and fetching one into place.
 //!
-//! A catalog model only ever appears under its final name after its size and SHA-256 matched
-//! the pinned catalog entry. Until then the bytes sit in a `.part` file beside it, which a later
+//! A downloaded model only ever appears under its final name after its size and SHA-256 matched
+//! the pinned entry. Until then the bytes sit in a `.part` file beside it, which a later
 //! download resumes instead of starting a multi-gigabyte transfer over.
 
 use std::{
@@ -16,7 +16,7 @@ use std::{
 use backup_core::{
     error::CoreError,
     hash::hash_file,
-    transcription::{WhisperModel, is_safe_absolute_path},
+    transcription::{ModelFile, is_safe_absolute_path},
 };
 
 /// The first four bytes of every ggml file whisper.cpp loads: `0x67676d6c` stored little-endian.
@@ -141,8 +141,8 @@ pub fn curl_arguments(url: &str, partial: &Path) -> Vec<std::ffi::OsString> {
     arguments
 }
 
-pub fn catalog_model_path(models_directory: &Path, model: &WhisperModel) -> PathBuf {
-    models_directory.join(model.file_name())
+pub fn model_path(models_directory: &Path, model: &ModelFile) -> PathBuf {
+    models_directory.join(&model.name)
 }
 
 fn partial_path(final_path: &Path) -> PathBuf {
@@ -151,12 +151,12 @@ fn partial_path(final_path: &Path) -> PathBuf {
     final_path.with_file_name(name)
 }
 
-/// Whether a catalog model is present at its exact catalog size.
+/// Whether a model is present at its exact size.
 ///
 /// Size only: the digest was checked before the file got its final name, and re-hashing
 /// gigabytes every time the settings window opens would make the window unusable.
-pub fn catalog_model_installed(models_directory: &Path, model: &WhisperModel) -> bool {
-    regular_file_len(&catalog_model_path(models_directory, model)) == Some(model.byte_count)
+pub fn model_installed(models_directory: &Path, model: &ModelFile) -> bool {
+    regular_file_len(&model_path(models_directory, model)) == Some(model.byte_count)
 }
 
 /// The length of `path` when it is a regular file and not a link to one.
@@ -188,16 +188,16 @@ pub fn validate_custom_model(path: &Path) -> Result<(), CoreError> {
 ///
 /// Resumes a partial file left by an earlier attempt, refuses to write through a link, and
 /// deletes a partial file whose bytes turned out wrong so the next attempt starts clean.
-pub fn install_catalog_model(
+pub fn install_model(
     models_directory: &Path,
-    model: &WhisperModel,
+    model: &ModelFile,
     fetcher: &dyn ModelFetcher,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(u64),
 ) -> Result<PathBuf, DownloadError> {
     fs::create_dir_all(models_directory).map_err(|_| DownloadError::Storage)?;
-    let final_path = catalog_model_path(models_directory, model);
-    if catalog_model_installed(models_directory, model) {
+    let final_path = model_path(models_directory, model);
+    if model_installed(models_directory, model) {
         return Ok(final_path);
     }
     let partial = partial_path(&final_path);
@@ -211,7 +211,7 @@ pub fn install_catalog_model(
         remove_if_present(&partial)?;
     }
     if regular_file_len(&partial) != Some(model.byte_count) {
-        fetcher.fetch(&model.download_url(), &partial, cancel, progress)?;
+        fetcher.fetch(&model.url, &partial, cancel, progress)?;
     }
     progress(regular_file_len(&partial).unwrap_or(0));
     let digest = hash_file(&partial).map_err(|_| DownloadError::Storage)?;
@@ -286,15 +286,14 @@ mod tests {
         }
     }
 
-    fn model_for(body: &[u8]) -> WhisperModel {
+    fn model_for(body: &[u8]) -> ModelFile {
         let digest = hash_reader(body, |_| {}).unwrap();
-        WhisperModel {
+        ModelFile {
             id: "fixture",
-            label: "Fixture",
+            name: "ggml-fixture.bin".to_owned(),
+            url: "https://example.test/ggml-fixture.bin".to_owned(),
             byte_count: digest.size,
             sha256: Box::leak(digest.sha256.into_boxed_str()),
-            english_only: false,
-            quantized: false,
         }
     }
 
@@ -306,7 +305,7 @@ mod tests {
         let fetcher = FakeFetcher::new(body);
         let reported = Cell::new(0);
 
-        let installed = install_catalog_model(
+        let installed = install_model(
             directory.path(),
             &model,
             &fetcher,
@@ -318,7 +317,7 @@ mod tests {
         assert_eq!(installed, directory.path().join("ggml-fixture.bin"));
         assert_eq!(fs::read(&installed).unwrap(), body);
         assert!(!directory.path().join("ggml-fixture.bin.part").exists());
-        assert!(catalog_model_installed(directory.path(), &model));
+        assert!(model_installed(directory.path(), &model));
         assert_eq!(reported.get(), body.len() as u64);
     }
 
@@ -330,7 +329,7 @@ mod tests {
         let mut fetcher = FakeFetcher::new(body);
         fetcher.stop_after = Some(10);
 
-        let first = install_catalog_model(
+        let first = install_model(
             directory.path(),
             &model,
             &fetcher,
@@ -338,10 +337,10 @@ mod tests {
             &mut |_| {},
         );
         assert_eq!(first.unwrap_err(), DownloadError::Network);
-        assert!(!catalog_model_installed(directory.path(), &model));
+        assert!(!model_installed(directory.path(), &model));
 
         fetcher.stop_after = None;
-        install_catalog_model(
+        install_model(
             directory.path(),
             &model,
             &fetcher,
@@ -350,7 +349,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(*fetcher.requests.lock().unwrap(), [0, 10]);
-        assert!(catalog_model_installed(directory.path(), &model));
+        assert!(model_installed(directory.path(), &model));
     }
 
     #[test]
@@ -359,7 +358,7 @@ mod tests {
         let model = model_for(b"lmgg the real model");
         let fetcher = FakeFetcher::new(b"lmgg a tampered one");
 
-        let result = install_catalog_model(
+        let result = install_model(
             directory.path(),
             &model,
             &fetcher,
@@ -380,7 +379,7 @@ mod tests {
         fs::write(directory.path().join("ggml-fixture.bin"), body).unwrap();
         let fetcher = FakeFetcher::new(body);
 
-        install_catalog_model(
+        install_model(
             directory.path(),
             &model,
             &fetcher,
@@ -402,7 +401,7 @@ mod tests {
         let body = b"lmgg model";
         let model = model_for(body);
 
-        let result = install_catalog_model(
+        let result = install_model(
             directory.path(),
             &model,
             &FakeFetcher::new(body),

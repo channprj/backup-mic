@@ -23,7 +23,7 @@ use backup_core::{
 use time::{OffsetDateTime, PrimitiveDateTime, UtcOffset, format_description::well_known::Rfc3339};
 
 use super::{
-    engine::{EngineError, Segment, Transcript, TranscriptionEngine},
+    engine::{EngineError, LocalModel, Segment, Transcript, TranscriptionEngine},
     output::{TranscriptMeta, missing_formats, write_transcript},
     timeline::{StartSource, local_modified_time, recording_start, source_label, start_from_name},
     translate::{TranslateError, Translator},
@@ -177,8 +177,8 @@ pub struct Finished {
 /// Everything one transcription needs besides the recording itself.
 pub struct Job<'a> {
     pub output_root: &'a Path,
-    /// The model's file, unless the model runs on the server.
-    pub model_path: Option<&'a Path>,
+    /// The model to load, unless it runs on the server.
+    pub model: Option<&'a LocalModel>,
     pub model_label: &'a str,
     pub options: &'a WhisperOptions,
     pub dictionary: &'a DictionaryContext,
@@ -205,7 +205,7 @@ pub fn transcribe_one(
     // fallback subtracts.
     let (mut transcript, duration_ms) = engine.transcribe(
         &candidate.audio_path,
-        job.model_path,
+        job.model,
         job.options,
         job.dictionary,
         &job.cancel,
@@ -485,7 +485,7 @@ mod tests {
         fn transcribe(
             &mut self,
             audio_path: &Path,
-            _model_path: Option<&Path>,
+            _model: Option<&LocalModel>,
             _options: &WhisperOptions,
             dictionary: &DictionaryContext,
             cancel: &AtomicBool,
@@ -541,7 +541,7 @@ mod tests {
         );
         let job = Job {
             output_root: fixture.output.path(),
-            model_path: Some(Path::new("/models/ggml-medium.bin")),
+            model: None,
             model_label: "Medium",
             options: &settings.whisper,
             dictionary: &dictionary,
@@ -597,7 +597,7 @@ mod tests {
         );
         let job = Job {
             output_root: fixture.output.path(),
-            model_path: Some(Path::new("/models/ggml-medium.bin")),
+            model: None,
             model_label: "Medium",
             options: &settings.whisper,
             dictionary: &DictionaryContext::default(),
@@ -696,7 +696,7 @@ mod tests {
         );
         let job = Job {
             output_root: fixture.output.path(),
-            model_path: Some(Path::new("/models/ggml-medium.bin")),
+            model: None,
             model_label: "Medium",
             options: &settings.whisper,
             dictionary: &dictionary,
@@ -773,7 +773,7 @@ mod tests {
             };
             let job = Job {
                 output_root: fixture.output.path(),
-                model_path: Some(Path::new("/models/ggml-medium.bin")),
+                model: None,
                 model_label: "Medium",
                 options: &settings.whisper,
                 dictionary: &DictionaryContext::default(),
@@ -829,7 +829,7 @@ mod tests {
         );
         let job = Job {
             output_root: fixture.output.path(),
-            model_path: Some(Path::new("/models/ggml-medium.bin")),
+            model: None,
             model_label: "Medium",
             options: &settings.whisper,
             dictionary: &DictionaryContext::default(),

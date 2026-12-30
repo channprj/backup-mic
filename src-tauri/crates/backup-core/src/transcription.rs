@@ -1,5 +1,4 @@
-//! Transcribing backed-up recordings, on a server or with whisper.cpp: the models and the
-//! settings.
+//! Transcribing backed-up recordings, on this Mac or on a server: the models and the settings.
 //!
 //! This module only decides what is allowed — which models exist, which bytes each one must be,
 //! and which option values are in range. Downloading, sending, decoding, and running a model are
@@ -33,14 +32,22 @@ pub const TINY_ASR_LANGUAGES: [&str; 6] = ["en", "ja", "ko", "ru", "uk", "zh"];
 pub const COHERE_MODEL: &str = "cohere-transcribe-2-q4";
 pub const COHERE_MODEL_LABEL: &str = "Cohere Transcribe 2";
 pub const COHERE_MODEL_BYTES: u64 = 1_404_711_296;
+const COHERE_MODEL_SHA256: &str =
+    "27ce7f9d9a69bf00353e8d69a17a4a79f070fad993a3e836ab76514589da8890";
+const COHERE_MODEL_FILE: &str = "cohere-transcribe-2.0-Q4_K_M.gguf";
+const COHERE_MODEL_REPOSITORY: &str = "https://huggingface.co/handy-computer/cohere-transcribe-2.0-gguf/resolve/c5ee570b152bafdede71a08da15a10526d889209";
 
 /// The transcription server. Recordings go there while [`ModelChoice::Server`] is chosen.
 pub const SERVER_HOST: &str = "transcribe.chann.dev";
 
-/// The languages the server model can be told to expect. It detects any other one itself.
+/// The languages Cohere Transcribe 2 can be told to expect, on the server and on this Mac. It
+/// detects any other one itself.
 pub const SERVER_LANGUAGES: [&str; 14] = [
     "ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh",
 ];
+
+/// The longest an e-mail address can be.
+const MAX_ACCOUNT_CHARS: usize = 320;
 
 /// The Hugging Face revision every catalog download is pinned to.
 ///
@@ -72,7 +79,36 @@ pub const DEFAULT_TRANSLATION_LANGUAGE: &str = "ko";
 /// The language value that asks whisper.cpp to detect the spoken language itself.
 pub const AUTO_LANGUAGE: &str = "auto";
 
-/// One downloadable ggml model and the exact bytes it must be.
+/// A model file to download and the exact bytes it must be.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelFile {
+    pub id: &'static str,
+    /// Its name in the models directory.
+    pub name: String,
+    pub url: String,
+    pub byte_count: u64,
+    pub sha256: &'static str,
+}
+
+/// Looks up a model that can be downloaded by its id.
+pub fn model_file(id: &str) -> Option<ModelFile> {
+    if id == COHERE_MODEL {
+        return Some(cohere_model_file());
+    }
+    whisper_model(id).map(WhisperModel::file)
+}
+
+pub fn cohere_model_file() -> ModelFile {
+    ModelFile {
+        id: COHERE_MODEL,
+        name: COHERE_MODEL_FILE.to_owned(),
+        url: format!("{COHERE_MODEL_REPOSITORY}/{COHERE_MODEL_FILE}"),
+        byte_count: COHERE_MODEL_BYTES,
+        sha256: COHERE_MODEL_SHA256,
+    }
+}
+
+/// One downloadable whisper.cpp model and the exact bytes it must be.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WhisperModel {
     pub id: &'static str,
@@ -94,6 +130,16 @@ impl WhisperModel {
             "{WHISPER_MODEL_REPOSITORY}/{WHISPER_MODEL_REVISION}/{}",
             self.file_name()
         )
+    }
+
+    pub fn file(&self) -> ModelFile {
+        ModelFile {
+            id: self.id,
+            name: self.file_name(),
+            url: self.download_url(),
+            byte_count: self.byte_count,
+            sha256: self.sha256,
+        }
     }
 }
 
@@ -250,8 +296,12 @@ pub fn whisper_model(id: &str) -> Option<&'static WhisperModel> {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ModelChoice {
-    /// [`SERVER_MODEL`] on [`SERVER_HOST`]: recordings leave this Mac.
+    /// The model that comes with the app: nothing to download, and nothing leaves this Mac.
     #[default]
+    TinyAsr,
+    /// [`COHERE_MODEL`], loaded from the models directory.
+    Cohere,
+    /// [`SERVER_MODEL`] on [`SERVER_HOST`]: recordings leave this Mac.
     Server,
     /// A catalog model, loaded from the models directory under its published file name.
     Catalog { id: String },
@@ -489,6 +539,8 @@ pub struct TranscriptionSettings {
     pub output_directory: Option<PathBuf>,
     pub models_directory: Option<PathBuf>,
     pub model: ModelChoice,
+    /// The account the server's API key was issued to; none for a key the user entered.
+    pub server_account: Option<String>,
     pub formats: TranscriptFormats,
     pub whisper: WhisperOptions,
     /// Whether the dictionary below is applied; entries are kept either way.
@@ -506,6 +558,7 @@ impl Default for TranscriptionSettings {
             output_directory: None,
             models_directory: None,
             model: ModelChoice::default(),
+            server_account: None,
             formats: TranscriptFormats::default(),
             whisper: WhisperOptions::default(),
             dictionary_enabled: true,
@@ -523,11 +576,15 @@ impl TranscriptionSettings {
             .chain(self.models_directory.iter())
             .all(|path| is_safe_absolute_path(path));
         let model_valid = match &self.model {
-            ModelChoice::Server => true,
+            ModelChoice::TinyAsr | ModelChoice::Cohere | ModelChoice::Server => true,
             ModelChoice::Catalog { id } => whisper_model(id).is_some(),
             ModelChoice::Custom { path } => is_safe_absolute_path(path),
         };
-        if paths_valid && model_valid && !self.formats.selected().is_empty() {
+        let account_valid = self.server_account.as_deref().is_none_or(|account| {
+            (1..=MAX_ACCOUNT_CHARS).contains(&account.chars().count())
+                && !account.chars().any(char::is_control)
+        });
+        if paths_valid && model_valid && account_valid && !self.formats.selected().is_empty() {
             self.whisper.validate()?;
             self.translation.validate()?;
             validate_dictionary(&self.dictionary)
@@ -572,9 +629,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_fresh_install_transcribes_on_the_server_once_it_is_switched_on() {
+    fn a_fresh_install_transcribes_on_this_mac_once_it_is_switched_on() {
         let settings = TranscriptionSettings::default();
-        assert_eq!(settings.model, ModelChoice::Server);
+        assert_eq!(settings.model, ModelChoice::TinyAsr);
         assert!(!settings.enabled, "transcription is opt-in");
         assert!(settings.validate().is_ok());
     }
@@ -591,6 +648,13 @@ mod tests {
             assert!(model.download_url().contains(WHISPER_MODEL_REVISION));
             assert!(model.download_url().ends_with(&model.file_name()));
         }
+        let cohere = model_file(COHERE_MODEL).unwrap();
+        assert_eq!(cohere.byte_count, COHERE_MODEL_BYTES);
+        assert_eq!(cohere.sha256.len(), 64);
+        assert!(cohere.url.starts_with("https://huggingface.co/"));
+        assert!(cohere.url.ends_with(&cohere.name));
+        assert_eq!(model_file("medium").unwrap().name, "ggml-medium.bin");
+        assert_eq!(model_file(TINY_ASR_MODEL), None, "it comes with the app");
         let sizes = WHISPER_MODELS.map(|model| model.byte_count);
         assert!(
             sizes.windows(2).all(|pair| pair[0] <= pair[1]),
@@ -621,6 +685,7 @@ mod tests {
                 aliases: vec!["백업마이크".to_owned()],
                 enabled: true,
             }],
+            server_account: Some("person@example.com".to_owned()),
             ..TranscriptionSettings::default()
         };
         let encoded = settings.encode().unwrap();
@@ -635,11 +700,19 @@ mod tests {
     #[test]
     fn stored_model_choices_keep_their_names() {
         for (stored, model) in [
+            (r#"{"kind":"tiny_asr"}"#, ModelChoice::TinyAsr),
+            (r#"{"kind":"cohere"}"#, ModelChoice::Cohere),
             (r#"{"kind":"server"}"#, ModelChoice::Server),
             (
                 r#"{"kind":"catalog","id":"medium"}"#,
                 ModelChoice::Catalog {
                     id: "medium".to_owned(),
+                },
+            ),
+            (
+                r#"{"kind":"custom","path":"/models/own.bin"}"#,
+                ModelChoice::Custom {
+                    path: PathBuf::from("/models/own.bin"),
                 },
             ),
         ] {
@@ -664,6 +737,7 @@ mod tests {
         assert_eq!(decoded.whisper.language, "ko");
         assert_eq!(decoded.whisper.beam_size, 5);
         assert_eq!(decoded.model, ModelChoice::default());
+        assert_eq!(decoded.server_account, None);
     }
 
     #[test]
@@ -675,6 +749,8 @@ mod tests {
             r#"{"output_directory":"/Users/example/../elsewhere"}"#,
             r#"{"formats":{"txt":false,"srt":false,"vtt":false,"json":false}}"#,
             r#"{"whisper":{"beam_size":9}}"#,
+            r#"{"server_account":""}"#,
+            r#"{"server_account":"person@example.com\n"}"#,
         ] {
             assert!(
                 matches!(

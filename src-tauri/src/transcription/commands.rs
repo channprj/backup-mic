@@ -7,7 +7,10 @@ use backup_core::{
     audit_log::{AuditLevel, AuditValue},
     dictionary::normalize_dictionary,
     error::{CoreError, PublicError},
-    transcription::{ModelChoice, TranscriptionSettings, TranslationSettings, whisper_model},
+    transcription::{
+        COHERE_MODEL, ModelChoice, TINY_ASR_MODEL, TranscriptionSettings, TranslationSettings,
+        whisper_model,
+    },
 };
 use tauri::{AppHandle, State};
 use tauri_plugin_dialog::DialogExt as _;
@@ -19,19 +22,21 @@ use super::{
         TranscriptionDictionaryDto, TranscriptionFolder, TranscriptionOptionsDto,
         TranscriptionSnapshotDto, TranslationSettingsDto,
     },
+    engine::EngineError,
     models::validate_custom_model,
     public_error,
     server::KeyError,
 };
 use crate::clock;
 
-pub const REGISTERED_COMMANDS: [&str; 17] = [
+pub const REGISTERED_COMMANDS: [&str; 18] = [
     "get_transcription_snapshot",
     "set_transcription_enabled",
     "save_transcription_options",
     "save_transcription_dictionary",
     "save_translation_settings",
     "select_server_model",
+    "select_local_model",
     "save_server_key",
     "delete_server_key",
     "select_whisper_model",
@@ -39,8 +44,8 @@ pub const REGISTERED_COMMANDS: [&str; 17] = [
     "choose_transcription_folder",
     "reset_transcription_folder",
     "open_transcription_folder",
-    "download_whisper_model",
-    "cancel_whisper_model_download",
+    "download_model",
+    "cancel_model_download",
     "transcribe_now",
     "cancel_transcription",
 ];
@@ -174,6 +179,42 @@ pub async fn select_server_model(
     .await
 }
 
+/// Selects one of the two models of this app's own on this Mac. The larger one can be selected
+/// before it was downloaded, like the Whisper models.
+#[tauri::command]
+pub async fn select_local_model(
+    app: AppHandle,
+    service: State<'_, TranscriptionService>,
+    model_id: String,
+) -> CommandResult {
+    let operation = "select_local_model";
+    let model = match model_id.as_str() {
+        TINY_ASR_MODEL if service.bundled_model_installed() => ModelChoice::TinyAsr,
+        TINY_ASR_MODEL => {
+            return Err(adapter(
+                service.inner(),
+                operation,
+                "model_files",
+                EngineError::BundledModelUnavailable.message_code(),
+            ));
+        }
+        COHERE_MODEL => ModelChoice::Cohere,
+        _ => {
+            return Err(refused(
+                service.inner(),
+                operation,
+                "request_validation",
+                CoreError::InvalidRequest,
+            ));
+        }
+    };
+    save(&app, service.inner(), operation, move |settings| {
+        settings.model = model;
+        Ok(())
+    })
+    .await
+}
+
 /// Keeps the server's API key in the Keychain. The window sends it once and never gets it back.
 #[tauri::command]
 pub async fn save_server_key(
@@ -284,7 +325,7 @@ pub async fn choose_transcription_folder(
     let (sender, receiver) = tokio::sync::oneshot::channel();
     let title = match folder {
         TranscriptionFolder::Output => "전사 결과 폴더 선택",
-        TranscriptionFolder::Models => "Whisper 모델 폴더 선택",
+        TranscriptionFolder::Models => "전사 모델 폴더 선택",
     };
     let current = service.folder(folder);
     let mut dialog = app.dialog().file().set_title(title);
@@ -370,7 +411,7 @@ pub async fn open_transcription_folder(
 }
 
 #[tauri::command]
-pub async fn download_whisper_model(
+pub async fn download_model(
     app: AppHandle,
     service: State<'_, TranscriptionService>,
     model_id: String,
@@ -382,7 +423,7 @@ pub async fn download_whisper_model(
         };
         let public = public_error(message_code, matches!(error, CoreError::Busy));
         service.app_state().report_public_failure(
-            "download_whisper_model",
+            "download_model",
             "download_start",
             &public,
             None,
@@ -393,9 +434,7 @@ pub async fn download_whisper_model(
 }
 
 #[tauri::command]
-pub async fn cancel_whisper_model_download(
-    service: State<'_, TranscriptionService>,
-) -> CommandResult {
+pub async fn cancel_model_download(service: State<'_, TranscriptionService>) -> CommandResult {
     service.cancel_download();
     Ok(service.snapshot())
 }
