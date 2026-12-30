@@ -1,7 +1,9 @@
 use std::{ffi::OsString, fs, path::Path};
 
 use backup_core::{backup::CancellationToken, error::CoreError};
-use backup_mic_lib::platform::macos::audio::{AppleAudioTools, AudioTools, afconvert_arguments};
+use backup_mic_lib::platform::macos::audio::{
+    AppleAudioTools, AudioTools, afconvert_arguments, decode_for_transcription,
+};
 use tempfile::tempdir;
 
 #[test]
@@ -28,6 +30,28 @@ fn production_apple_tools_convert_and_inspect_a_pcm_wav() {
     assert_eq!(converted.valid_frames, 48_000);
     assert!(converted.audio_bytes > 0);
     assert!(converted.packets > 0);
+}
+
+#[test]
+fn every_kind_of_recording_becomes_16_khz_mono_for_transcription() {
+    let directory = tempdir().unwrap();
+    for (rate, channels) in [
+        (16_000, 1),
+        (16_000, 2),
+        (8_000, 1),
+        (48_000, 1),
+        (48_000, 2),
+    ] {
+        let wav = directory.path().join(format!("{rate}-{channels}.wav"));
+        let decoded = directory
+            .path()
+            .join(format!("{rate}-{channels}-decoded.wav"));
+        write_pcm_wav(&wav, rate, channels, rate);
+        decode_for_transcription(&wav, &decoded, &|| false).unwrap();
+        let decoded = AppleAudioTools.inspect(&decoded).unwrap();
+        assert_eq!((decoded.sample_rate_hz, decoded.channels), (16_000, 1));
+        assert!(decoded.valid_frames.abs_diff(16_000) < 100, "{decoded:?}");
+    }
 }
 
 #[test]

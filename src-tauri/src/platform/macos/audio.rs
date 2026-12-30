@@ -123,21 +123,20 @@ pub const TRANSCRIPTION_SAMPLE_RATE_HZ: u32 = 16_000;
 /// Decodes any backed-up artifact to the 16 kHz mono 16-bit WAV whisper.cpp reads.
 ///
 /// `--mix` downmixes rather than dropping channels, so a two-transmitter stereo recording keeps
-/// both voices.
+/// both voices. `afconvert` refuses it for a file that already has this format.
 pub fn decode_for_transcription(
     input: &Path,
     output: &Path,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<(), CoreError> {
-    convert(
-        input,
-        output,
-        transcription_decode_arguments(input, output),
-        cancelled,
-    )
+    let mut arguments = transcription_decode_arguments(input, output);
+    if AppleAudioTools.inspect(input)?.channels > 1 {
+        arguments.push(OsString::from("--mix"));
+    }
+    convert(input, output, arguments, cancelled)
 }
 
-pub fn transcription_decode_arguments(input: &Path, output: &Path) -> Vec<OsString> {
+fn transcription_decode_arguments(input: &Path, output: &Path) -> Vec<OsString> {
     vec![
         input.as_os_str().to_owned(),
         OsString::from("-o"),
@@ -148,7 +147,6 @@ pub fn transcription_decode_arguments(input: &Path, output: &Path) -> Vec<OsStri
         OsString::from(format!("LEI16@{TRANSCRIPTION_SAMPLE_RATE_HZ}")),
         OsString::from("--channels"),
         OsString::from("1"),
-        OsString::from("--mix"),
     ]
 }
 
