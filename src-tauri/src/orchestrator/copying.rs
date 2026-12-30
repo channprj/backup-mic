@@ -370,6 +370,7 @@ pub(super) fn process_prepared_source(
     }
 
     let mut converted_files = 0_u64;
+    let mut left_unconverted = false;
     if preferences.m4a_conversion {
         log.at("conversion", None);
         let cohort = state
@@ -392,14 +393,17 @@ pub(super) fn process_prepared_source(
                 return finish_source_failure(state, clock, &log, source, run_id, error);
             }
             log.at("conversion", Some(&recording.artifact.relative_path));
-            // A WAV that is gone or away is not this run's: every file of the run was just read.
             let root = match find_convertible_wav(
                 destination,
                 &recording,
                 state.free_space_reserve_bytes(),
             ) {
                 Ok(ArchivedCopy::Present(root)) => root,
-                Ok(ArchivedCopy::Missing | ArchivedCopy::Away) => continue,
+                Ok(ArchivedCopy::Missing | ArchivedCopy::Away) => {
+                    // One of this run was read again a moment ago, and its folder left since.
+                    left_unconverted |= recording.backup_run_id == run_id;
+                    continue;
+                }
                 Err(error) => {
                     return finish_source_failure(state, clock, &log, source, run_id, error);
                 }
@@ -420,7 +424,9 @@ pub(super) fn process_prepared_source(
             }
         }
         if convertible.is_empty() {
-            state.ledger.lock().commit_empty_m4a_barrier(&run_id)?;
+            if !left_unconverted {
+                state.ledger.lock().commit_empty_m4a_barrier(&run_id)?;
+            }
         } else {
             let ids = convertible
                 .iter()
@@ -502,7 +508,8 @@ pub(super) fn process_prepared_source(
     }
 
     log.at("deletion_evidence", None);
-    let deletion_candidate_ready = preferences.m4a_conversion
+    let all_converted = preferences.m4a_conversion && !left_unconverted;
+    let deletion_candidate_ready = all_converted
         && !source.scan.files.is_empty()
         && source.scan.unsafe_session_count == 0
         && source.copy_barrier.verified_count() == source.scan.files.len();
@@ -519,7 +526,7 @@ pub(super) fn process_prepared_source(
     state.ledger.lock().finish_backup_run(
         &run_id,
         &finished_at,
-        if preferences.m4a_conversion {
+        if all_converted {
             "completed"
         } else {
             "wav_backup_complete_source_retained"
@@ -536,7 +543,7 @@ pub(super) fn process_prepared_source(
     log.completed(
         if phase == BackupPhase::NothingNew {
             "nothing_new"
-        } else if preferences.m4a_conversion {
+        } else if all_converted {
             "completed"
         } else {
             "wav_retained"

@@ -99,6 +99,8 @@ pub fn find_archived_copy(
 
 /// Whether the folder is on another disk than the startup disk and that disk is not mounted, as far
 /// as the path tells.
+// shortcut: another disk with the same name passes for it, which costs an earlier folder's
+// recordings a second copy; keep the disk's UUID with `archive_root` when that matters.
 pub fn disk_is_away(folder: &Path) -> bool {
     let Some(name) = disk_name_in_path(folder) else {
         return false;

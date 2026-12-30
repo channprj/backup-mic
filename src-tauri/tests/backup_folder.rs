@@ -4,11 +4,12 @@ use std::{
     fs,
     os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicUsize, Ordering},
     time::Duration,
 };
 
 use backup_core::{
-    artifact::AudioDescription,
+    artifact::{AudioDescription, OutputFormat},
     backup::{CancellationToken, CopyFaultPoint},
     clock::Clock,
     deletion::{DeletionOutcome, TrashAdapter},
@@ -729,6 +730,53 @@ fn an_earlier_folder_that_leaves_during_a_run_costs_only_its_own_recordings() {
         fixture.back_up();
         assert_eq!(fixture.files_in("second").len(), 1);
     }
+}
+
+#[test]
+fn an_earlier_folder_that_leaves_after_one_of_its_wavs_was_read_does_not_end_the_run() {
+    struct LeavesAtTheSecondRecording(FolderIsAwayDuringRun, AtomicUsize);
+
+    impl SourceCopyFaults for LeavesAtTheSecondRecording {
+        fn check(&self, source_id: &SourceId, point: CopyFaultPoint) -> Result<(), CoreError> {
+            let is_open = point == CopyFaultPoint::SourceOpen;
+            if is_open && self.1.fetch_add(1, Ordering::Relaxed) == 1 {
+                self.0.check(source_id, point)?;
+            }
+            Ok(())
+        }
+    }
+
+    let fixture = Fixture::new().keep_wav();
+    let recorder = fixture.root.path().join("recorder/RECORD/FOLDER01");
+    fs::remove_file(recorder.join("REC0001.txt")).unwrap();
+    write_pcm_wav(&recorder.join("REC0002.wav"), 23);
+    fixture.back_up();
+    fixture.switch_to("second");
+    fixture.convert_to_m4a(true);
+
+    let outcome = fixture
+        .run_with(&LeavesAtTheSecondRecording(
+            FolderIsAwayDuringRun(fixture.folder("first")),
+            AtomicUsize::new(0),
+        ))
+        .unwrap();
+
+    assert_eq!(outcome.error, None);
+    assert_eq!(outcome.verified_files, 1);
+    assert!(!outcome.deletion_ready);
+    let ledger = Ledger::open(fixture.root.path().join("ledger.sqlite3")).unwrap();
+    assert!(ledger.unfinished_backup_runs().unwrap().is_empty());
+    assert!(fixture.files_in("second").is_empty());
+
+    fixture.set_mode("first", 0o700);
+    assert!(fixture.back_up().deletion_ready);
+    let recordings = fixture.recordings();
+    assert_eq!(recordings.len(), 2);
+    assert!(
+        recordings
+            .iter()
+            .all(|recording| recording.artifact.format == OutputFormat::M4a)
+    );
 }
 
 #[test]
