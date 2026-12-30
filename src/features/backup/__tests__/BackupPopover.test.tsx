@@ -126,7 +126,7 @@ describe("BackupPopover", () => {
     renderPopover(manualIdle);
 
     expect(screen.getByText("녹음기 연결됨")).toBeInTheDocument();
-    expect(screen.getByText("지금 백업을 눌러 새 녹음을 확인하세요")).toBeInTheDocument();
+    expect(screen.getByText("지금 백업을 눌러 새 녹음을 확인하세요.")).toBeInTheDocument();
     expect(screen.queryByText("녹음기를 확인하는 중")).not.toBeInTheDocument();
   });
 
@@ -258,7 +258,7 @@ describe("BackupPopover", () => {
   it("shows accessible overall and per-recorder copy progress", () => {
     renderPopover(copying);
     expect(screen.getByText("WAV 파일을 복사하는 중")).toBeInTheDocument();
-    expect(screen.getByText("완료될 때까지 녹음기를 연결해 두세요")).toBeInTheDocument();
+    expect(screen.getByText("완료될 때까지 녹음기를 연결해 두세요.")).toBeInTheDocument();
     expect(screen.getByText("50 MB / 100 MB")).toBeInTheDocument();
     expect(screen.queryByText("원본은 그대로 유지됩니다")).not.toBeInTheDocument();
     expect(screen.getByRole("progressbar", { name: "전체 백업 진행률" })).toHaveAttribute(
@@ -278,8 +278,59 @@ describe("BackupPopover", () => {
     expect(screen.getByLabelText("백업 단계")).toHaveTextContent(/원본 재검증휴지통 이동$/);
     unmount();
 
-    renderPopover({ ...copying, artifact_format: "wav" });
+    // Originals only leave the recorder once their M4A is verified.
+    renderPopover({ ...copying, artifact_format: "wav", retirement_mode: "automatic" });
     expect(screen.getByLabelText("백업 단계")).toHaveTextContent(/^전체 WAV 복사WAV 검증$/);
+  });
+
+  it("counts a single recorder once, and shows no count while files are being found", () => {
+    const { unmount } = renderPopover(copying);
+    const recorder = () => within(screen.getByRole("region", { name: "녹음기 상태" }));
+    expect(recorder().getByText("DJI Mic Mini 2S · 백업 중")).toBeInTheDocument();
+    expect(recorder().queryByText(/\/6개/)).not.toBeInTheDocument();
+    unmount();
+
+    // The last run's progress stays until this one starts copying.
+    const finished = { ...copying.sources[0].progress, percent: 100, verified_files: 6 };
+    renderPopover({
+      ...copying,
+      phase: "scanning",
+      current_stage: null,
+      sources: [{ ...copying.sources[0], phase: "scanning", progress: finished }],
+    });
+    expect(recorder().getByText("DJI Mic Mini 2S · 확인 중")).toBeInTheDocument();
+    expect(recorder().queryByText(/개$/)).not.toBeInTheDocument();
+  });
+
+  it("does not promise an automatic backup that is switched off", () => {
+    renderPopover({ ...manualIdle, sources: [] });
+    expect(screen.getByText("녹음기를 연결한 뒤 지금 백업을 눌러 주세요.")).toBeInTheDocument();
+    expect(screen.queryByText(/자동으로 백업합니다/)).not.toBeInTheDocument();
+  });
+
+  it("keeps the rows of a full activity log in place when a new entry pushes one out", () => {
+    const entries = Array.from({ length: 51 }, (_, index) => ({
+      occurred_at: `2026-08-09T00:00:${String(index).padStart(2, "0")}Z`,
+      code: "device_detected",
+      source_id: null,
+      source_label: `Recorder ${index}`,
+      count_value: null,
+      byte_value: null,
+      severity: "info" as const,
+    })).reverse();
+    const { actions, rerender } = renderPopover({
+      ...complete,
+      recent_activity: entries.slice(1),
+    });
+    const row = screen.getByText(/^Recorder 30 /).closest("li");
+    rerender(
+      <BackupPopover
+        snapshot={{ ...complete, recent_activity: entries.slice(0, 50) }}
+        actions={actions}
+      />,
+    );
+    expect(screen.getByText(/^Recorder 50 /)).toBeInTheDocument();
+    expect(screen.getByText(/^Recorder 30 /).closest("li")).toBe(row);
   });
 
   it("gives each recorder its own bar only when several are being backed up", () => {
@@ -343,7 +394,7 @@ describe("BackupPopover", () => {
       artifact_format: "wav",
       settings: { ...complete.settings, m4a_conversion: false },
     });
-    expect(screen.getByText("외장 디스크 원본을 유지합니다")).toBeInTheDocument();
+    expect(screen.getByText("M4A 변환이 꺼져 있어 원본은 녹음기에 그대로 둡니다.")).toBeInTheDocument();
   });
 
   it("shows the failed revalidation stage, safe support code, and current log action", () => {

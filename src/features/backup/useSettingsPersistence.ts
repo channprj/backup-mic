@@ -92,7 +92,7 @@ export function useSettingsPersistence(snapshot: AppSnapshot, actions: BackupAct
         settings: current.settings,
       }));
       if (persisted.destination_display && persisted.destination_display !== previousDisplay) {
-        setDestinationStatus("백업 폴더가 변경되었습니다");
+        setDestinationStatus("백업 폴더를 변경했습니다.");
       }
     } catch (error) {
       setActionError(describeError(error, { fallback, title: "백업 폴더를 변경하지 못했습니다" }));

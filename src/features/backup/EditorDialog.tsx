@@ -26,6 +26,7 @@ export function EditorDialog({
   busy,
   notice,
   failure,
+  onOpenLogs,
   submitLabel,
   submitDisabled = false,
   extraAction,
@@ -39,6 +40,7 @@ export function EditorDialog({
   busy: boolean;
   notice?: ReactNode;
   failure?: ActionError | null;
+  onOpenLogs?: () => void;
   submitLabel: string;
   submitDisabled?: boolean;
   extraAction?: ReactNode;
@@ -46,6 +48,8 @@ export function EditorDialog({
   onSubmit: () => void;
   children: ReactNode;
 }) {
+  // The form stays on screen while it fades out, and a second click there would submit it again.
+  const locked = busy || !open;
   return (
     <Dialog open={open} onOpenChange={(next) => !next && !busy && onClose()}>
       <DialogContent
@@ -58,7 +62,7 @@ export function EditorDialog({
           noValidate
           onSubmit={(event) => {
             event.preventDefault();
-            onSubmit();
+            if (!locked) onSubmit();
           }}
         >
           <DialogHeader className="border-b px-5 py-4">
@@ -69,14 +73,17 @@ export function EditorDialog({
             {children}
           </div>
           {notice || failure ? (
-            <div className="px-5 pb-4">{failure ? <FailureAlert failure={failure} /> : notice}</div>
+            <div className="flex flex-col gap-2 border-t px-5 py-3">
+              {failure ? <FailureAlert failure={failure} onOpenLogs={onOpenLogs} /> : null}
+              {notice}
+            </div>
           ) : null}
           <DialogFooter className="border-t px-5 py-3">
             {extraAction ? <div className="mr-auto">{extraAction}</div> : null}
-            <Button type="button" variant="outline" disabled={busy} onClick={onClose}>
+            <Button type="button" variant="outline" disabled={locked} onClick={onClose}>
               취소
             </Button>
-            <Button type="submit" disabled={busy || submitDisabled}>
+            <Button type="submit" disabled={locked || submitDisabled}>
               {busy ? <Spinner /> : null}
               {submitLabel}
             </Button>

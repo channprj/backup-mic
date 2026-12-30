@@ -15,18 +15,18 @@ import {
   SettingsSection,
 } from "../backup/SettingsControls";
 import { transcriptionClient, type TranscriptionActions } from "./client";
-import type { TranscriptFormats, TranscriptionSnapshot, WhisperOptions } from "./contracts";
+import type { TranscriptFormats, TranscriptionSnapshot } from "./contracts";
 import { DictionarySection } from "./DictionarySection";
 import { FolderSetting } from "./FolderSetting";
 import { ModelSection } from "./ModelSection";
-import { defaultWhisperOptions, formatChoices, jobSummary } from "./options";
+import { formatChoices, jobSummary } from "./options";
 import { TranslationSection } from "./TranslationSection";
-import { useTranscriptionPersistence } from "./useTranscriptionPersistence";
+import { useTranscriptionPersistence, type RowState } from "./useTranscriptionPersistence";
 import { useTranscriptionSnapshot } from "./useTranscriptionSnapshot";
 import { WhisperOptionsSection } from "./WhisperOptionsSection";
 
 /** Loads the transcription view for the settings window's transcribe tab. */
-export function TranscriptionPanel() {
+export function TranscriptionPanel({ onOpenLogs }: { onOpenLogs?: () => void }) {
   const { snapshot, loading, errorCode, refresh } = useTranscriptionSnapshot();
 
   if (loading) {
@@ -46,19 +46,22 @@ export function TranscriptionPanel() {
     );
   }
 
-  return <TranscriptionView snapshot={snapshot} actions={transcriptionClient} />;
+  return (
+    <TranscriptionView snapshot={snapshot} actions={transcriptionClient} onOpenLogs={onOpenLogs} />
+  );
 }
 
 export function TranscriptionView({
   snapshot,
   actions,
+  onOpenLogs,
 }: {
   snapshot: TranscriptionSnapshot;
   actions: TranscriptionActions;
+  onOpenLogs?: () => void;
 }) {
   const persistence = useTranscriptionPersistence(snapshot, actions);
-  const { view, pending } = persistence;
-  const optionsPending = pending.has("options");
+  const { view, pending, rowState } = persistence;
   const [editingDictionary, setEditingDictionary] = useState(false);
   const failure =
     persistence.actionError ??
@@ -67,7 +70,7 @@ export function TranscriptionView({
       : null);
 
   return (
-    <SettingsPane failure={editingDictionary ? null : failure}>
+    <SettingsPane failure={editingDictionary ? null : failure} onOpenLogs={onOpenLogs}>
       <SettingsSection
         id="transcription-title"
         title="전사"
@@ -92,14 +95,14 @@ export function TranscriptionView({
           label="이전에 백업한 녹음도 전사"
           description="전사를 켜기 전에 백업된 녹음까지 오래된 순서로 전사합니다."
           checked={view.include_existing_recordings}
-          pending={optionsPending}
+          {...rowState("options", "include_existing_recordings")}
           onChange={(include) =>
             void persistence.saveOptions({ include_existing_recordings: include })
           }
         />
         <FormatsRow
           formats={view.formats}
-          pending={optionsPending}
+          {...rowState("options", "formats")}
           onChange={(formats) => void persistence.saveOptions({ formats })}
         />
         <FolderSetting
@@ -117,8 +120,10 @@ export function TranscriptionView({
       <DictionarySection
         enabled={view.dictionary_enabled}
         entries={view.dictionary}
-        pending={pending.has("dictionary")}
+        busy={pending.has("dictionary")}
+        row={rowState("dictionary", "enabled")}
         failure={persistence.actionError}
+        onOpenLogs={onOpenLogs}
         onEditingChange={(editing) => {
           persistence.clearError();
           setEditingDictionary(editing);
@@ -128,17 +133,15 @@ export function TranscriptionView({
 
       <TranslationSection
         translation={view.translation}
-        pending={pending.has("translation")}
-        onSave={(translation) => void persistence.saveTranslation(translation)}
+        row={(field) => rowState("translation", field)}
+        onSave={(change) => void persistence.saveTranslation(change)}
       />
 
       <WhisperOptionsSection
         whisper={view.whisper}
-        pending={optionsPending}
-        onChange={(change: Partial<WhisperOptions>) =>
-          void persistence.saveOptions({ whisper: { ...view.whisper, ...change } })
-        }
-        onReset={() => void persistence.saveOptions({ whisper: { ...defaultWhisperOptions } })}
+        row={(field) => rowState("options", field)}
+        onChange={(whisper) => void persistence.saveOptions({ whisper })}
+        onReset={() => void persistence.resetWhisperOptions()}
       />
     </SettingsPane>
   );
@@ -147,10 +150,10 @@ export function TranscriptionView({
 function FormatsRow({
   formats,
   pending,
+  disabled,
   onChange,
-}: {
+}: RowState & {
   formats: TranscriptFormats;
-  pending: boolean;
   onChange: (formats: TranscriptFormats) => void;
 }) {
   return (
@@ -164,7 +167,7 @@ function FormatsRow({
         variant="outline"
         aria-label="저장 형식"
         value={formatChoices.filter(({ key }) => formats[key]).map(({ key }) => key)}
-        disabled={pending}
+        disabled={disabled}
         onValueChange={(keys) => {
           if (keys.length === 0) return;
           onChange({

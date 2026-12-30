@@ -26,7 +26,7 @@ function Progress({
         className={cn(
           "h-full rounded-full bg-primary",
           indeterminate
-            ? "w-2/5 animate-indeterminate"
+            ? "w-2/5 animate-indeterminate motion-reduce:w-full motion-reduce:opacity-40"
             : "w-full transition-transform duration-500 ease-out"
         )}
         style={

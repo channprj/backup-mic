@@ -7,6 +7,7 @@ import {
 } from "../backup/SettingsControls";
 import { ollamaModelPattern, ollamaUrlPattern, type TranslationSettings } from "./contracts";
 import { defaultOllamaUrl, isLocalOllamaUrl, translationLanguageChoices } from "./options";
+import type { RowState } from "./useTranscriptionPersistence";
 
 /**
  * Translating finished transcripts with a local Ollama model.
@@ -16,15 +17,13 @@ import { defaultOllamaUrl, isLocalOllamaUrl, translationLanguageChoices } from "
  */
 export function TranslationSection({
   translation,
-  pending,
+  row,
   onSave,
 }: {
   translation: TranslationSettings;
-  pending: boolean;
-  onSave: (translation: TranslationSettings) => void;
+  row: (field: keyof TranslationSettings) => RowState;
+  onSave: (change: Partial<TranslationSettings>) => void;
 }) {
-  const save = (change: Partial<TranslationSettings>) => onSave({ ...translation, ...change });
-
   return (
     <SettingsSection
       id="translation-title"
@@ -40,8 +39,8 @@ export function TranslationSection({
         label="전사 후 번역"
         description="Ollama가 실행 중이어야 합니다. 원본 전사는 번역과 상관없이 저장됩니다."
         checked={translation.enabled}
-        pending={pending}
-        onChange={(enabled) => save({ enabled })}
+        {...row("enabled")}
+        onChange={(enabled) => onSave({ enabled })}
       />
       <SettingChoiceRow
         id="translation-language"
@@ -49,8 +48,8 @@ export function TranslationSection({
         description="녹음이 이미 이 언어이면 모델에 보내지 않고 그대로 저장합니다."
         value={translation.target_language}
         choices={translationLanguageChoices}
-        pending={pending}
-        onChange={(target_language) => save({ target_language })}
+        {...row("target_language")}
+        onChange={(target_language) => onSave({ target_language })}
       />
       <TextInputRow
         id="translation-ollama-url"
@@ -58,9 +57,9 @@ export function TranslationSection({
         description={`기본값은 ${defaultOllamaUrl}입니다.`}
         value={translation.ollama_url}
         placeholder={defaultOllamaUrl}
-        pending={pending}
+        {...row("ollama_url")}
         isValid={(url) => url.length <= 512 && ollamaUrlPattern.test(url)}
-        onChange={(url) => save({ ollama_url: url.replace(/\/+$/u, "") })}
+        onChange={(url) => onSave({ ollama_url: url.replace(/\/+$/u, "") })}
       />
       <TextInputRow
         id="translation-ollama-model"
@@ -68,9 +67,9 @@ export function TranslationSection({
         description="Ollama에 받아 둔 모델 이름입니다. 비워 두면 번역하지 않습니다."
         value={translation.ollama_model}
         placeholder="예: qwen2.5:7b"
-        pending={pending}
+        {...row("ollama_model")}
         isValid={(model) => model.length <= 128 && ollamaModelPattern.test(model)}
-        onChange={(ollama_model) => save({ ollama_model })}
+        onChange={(ollama_model) => onSave({ ollama_model })}
       />
       {translation.enabled && !translation.ollama_model ? (
         <SettingNote>모델 이름을 넣으면 다음 녹음부터 번역합니다.</SettingNote>

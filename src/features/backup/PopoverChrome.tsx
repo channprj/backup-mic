@@ -96,6 +96,14 @@ const severityDot = {
 } as const;
 
 export function ActivityFeed({ activity }: { activity: AppSnapshot["recent_activity"] }) {
+  // Rust keeps the newest 50, so a position says nothing about which entry it is.
+  const repeats = new Map<string, number>();
+  const keyOf = (entry: (typeof activity)[number]) => {
+    const identity = JSON.stringify(entry);
+    const repeat = repeats.get(identity) ?? 0;
+    repeats.set(identity, repeat + 1);
+    return `${identity}-${repeat}`;
+  };
   return (
     <section aria-labelledby="activity-title">
       <div className="flex items-baseline justify-between pb-1.5 text-xs text-muted-foreground">
@@ -106,10 +114,9 @@ export function ActivityFeed({ activity }: { activity: AppSnapshot["recent_activ
       </div>
       {activity.length ? (
         <ol>
-          {activity.map((entry, index) => (
+          {activity.map((entry) => (
             <Item
-              // The list grows at the top, so counting from the end keeps each row's identity.
-              key={`${entry.occurred_at}-${entry.code}-${activity.length - index}`}
+              key={keyOf(entry)}
               asChild
               className="gap-2.5 px-0 py-1.5 animate-in fade-in-0 duration-300"
             >

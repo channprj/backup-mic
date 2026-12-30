@@ -1,7 +1,8 @@
-import { useState, type ComponentProps, type ReactNode } from "react";
-import { FolderOpenIcon, RotateCcwIcon } from "lucide-react";
+import { useEffect, useRef, useState, type ComponentProps, type ReactNode } from "react";
+import { ChevronDownIcon, FolderOpenIcon, RotateCcwIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import {
   Field,
   FieldContent,
@@ -25,7 +26,7 @@ import type { ActionError } from "./format";
  */
 export const freeSpaceReserveChoices = [5, 10, 20, 50, 100].map((gibibytes) => ({
   value: gibibytes,
-  label: `${gibibytes} GiB`,
+  label: `${gibibytes} GB`,
 }));
 
 export const rescanIntervalChoices: ReadonlyArray<{ value: number; label: string }> = [
@@ -36,7 +37,10 @@ export const rescanIntervalChoices: ReadonlyArray<{ value: number; label: string
   { value: 300, label: "5분" },
 ];
 
-/** A tab's scrolling content, with a failure pinned above it so it is seen from any position. */
+/**
+ * A tab's scrolling content, with a failure pinned below it. It is seen from any scroll position
+ * there, as in a dialog, and the rows do not move away from the pointer when it appears.
+ */
 export function SettingsPane({
   failure,
   onOpenLogs,
@@ -46,16 +50,27 @@ export function SettingsPane({
   onOpenLogs?: () => void;
   children: ReactNode;
 }) {
+  const used = useRef<Element | null>(null);
+  // The alert takes room from the rows, and must not cover the one it is about.
+  const failed = failure !== null;
+  useEffect(() => {
+    if (failed) used.current?.scrollIntoView({ block: "nearest" });
+  }, [failed]);
   return (
     <>
+      <div
+        className="min-h-0 flex-1 overflow-y-auto overscroll-contain"
+        onClickCapture={(event) => {
+          used.current = (event.target as Element).closest("[data-slot=field]");
+        }}
+      >
+        <div className="flex flex-col gap-7 px-5 pt-5 pb-7">{children}</div>
+      </div>
       {failure ? (
-        <div className="px-5 pt-4">
+        <div className="border-t px-5 py-3">
           <FailureAlert failure={failure} onOpenLogs={onOpenLogs} />
         </div>
       ) : null}
-      <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
-        <div className="flex flex-col gap-7 px-5 pt-5 pb-7">{children}</div>
-      </div>
     </>
   );
 }
@@ -90,6 +105,61 @@ export function SettingsSection({
   );
 }
 
+/** Rows folded away behind a row that opens them. */
+export function FoldedRows({
+  label,
+  openLabel = label,
+  onOpenChange,
+  children,
+}: {
+  label: string;
+  openLabel?: string;
+  onOpenChange?: (open: boolean) => void;
+  children: ReactNode;
+}) {
+  const [open, setOpen] = useState(false);
+  // Only a click animates. A tab that is shown again would otherwise replay the opening and lose
+  // its scroll position.
+  const [animating, setAnimating] = useState(false);
+  return (
+    <Collapsible
+      open={open}
+      onOpenChange={(next) => {
+        setAnimating(true);
+        setOpen(next);
+        onOpenChange?.(next);
+      }}
+    >
+      <CollapsibleTrigger asChild>
+        <Button
+          variant="ghost"
+          className="h-10 w-full justify-between rounded-none px-4 has-[>svg]:px-4 focus-visible:ring-inset active:scale-100"
+        >
+          {open ? openLabel : label}
+          <ChevronDownIcon
+            className={cn(
+              "text-muted-foreground transition-transform duration-200",
+              open && "rotate-180",
+            )}
+          />
+        </Button>
+      </CollapsibleTrigger>
+      <CollapsibleContent
+        className={cn(
+          "overflow-hidden",
+          animating &&
+            "data-[state=closed]:animate-collapsible-up data-[state=open]:animate-collapsible-down",
+        )}
+        onAnimationEnd={(event) => {
+          if (event.target === event.currentTarget) setAnimating(false);
+        }}
+      >
+        <div className="divide-y border-t">{children}</div>
+      </CollapsibleContent>
+    </Collapsible>
+  );
+}
+
 const descriptionId = (id: string) => `${id}-description`;
 
 /** One setting: what it is on the left, its control on the right. */
@@ -118,9 +188,12 @@ export function SettingField({
           <FieldDescription id={id ? descriptionId(id) : undefined}>{description}</FieldDescription>
         ) : null}
       </FieldContent>
-      <div className="flex shrink-0 items-center gap-2">
+      <div className="flex shrink-0 items-center gap-2 [&_:disabled]:transition-opacity [&_:disabled]:duration-300">
         {pending ? (
-          <Spinner className="text-muted-foreground" aria-label={`${label} 저장 중`} />
+          // Most saves are over before a spinner would be anything but a flicker.
+          <span className="fill-mode-backwards animate-in fade-in-0 delay-300 duration-200">
+            <Spinner className="text-muted-foreground" aria-label={`${label} 저장 중`} />
+          </span>
         ) : null}
         {children}
       </div>
@@ -159,7 +232,11 @@ interface RowProps<Value> {
   label: string;
   description?: ReactNode;
   value: Value;
+  /** This row is being saved. */
   pending: boolean;
+  /** Another setting written in the same call is being saved. The changed control itself stays
+      enabled, because disabling it would take keyboard focus away from it. */
+  disabled?: boolean;
   onChange: (value: Value) => void;
 }
 
@@ -169,9 +246,9 @@ export function SettingRow({
   description,
   checked,
   pending,
-  disabled = pending,
+  disabled = false,
   onChange,
-}: Omit<RowProps<boolean>, "value"> & { checked: boolean; disabled?: boolean }) {
+}: Omit<RowProps<boolean>, "value"> & { checked: boolean }) {
   return (
     <SettingField id={id} label={label} description={description} pending={pending}>
       <Switch
@@ -199,6 +276,7 @@ export function SettingChoiceRow<Value extends string | number>({
   value,
   choices,
   pending,
+  disabled = false,
   onChange,
 }: RowProps<Value> & { choices: ReadonlyArray<{ value: Value; label: string }> }) {
   const options = choices.some((choice) => choice.value === value)
@@ -210,7 +288,7 @@ export function SettingChoiceRow<Value extends string | number>({
         id={id}
         aria-describedby={descriptionId(id)}
         value={value}
-        disabled={pending}
+        disabled={disabled}
         onChange={(event) => {
           const chosen = options.find((choice) => String(choice.value) === event.target.value);
           if (chosen) onChange(chosen.value);
@@ -269,6 +347,7 @@ export function TextInputRow({
   value,
   placeholder,
   pending,
+  disabled = false,
   isValid,
   onChange,
 }: RowProps<string> & { placeholder?: string; isValid: (value: string) => boolean }) {
@@ -283,7 +362,7 @@ export function TextInputRow({
         autoCorrect="off"
         placeholder={placeholder}
         value={value}
-        disabled={pending}
+        disabled={disabled}
         normalize={(draft) => (isValid(draft.trim()) ? draft.trim() : null)}
         onCommit={onChange}
       />
@@ -301,6 +380,7 @@ export function NumberRow({
   max,
   step,
   pending,
+  disabled = false,
   onChange,
 }: RowProps<number> & { min: number; max: number; step: number }) {
   return (
@@ -315,7 +395,7 @@ export function NumberRow({
         max={max}
         step={step}
         value={String(value)}
-        disabled={pending}
+        disabled={disabled}
         normalize={(draft) => {
           const parsed = Number(draft);
           if (draft.trim() === "" || !(parsed >= min && parsed <= max)) return null;

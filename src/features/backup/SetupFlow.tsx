@@ -176,7 +176,7 @@ export function SetupFlow({ snapshot, actions, busy }: SetupFlowProps) {
               key={key}
               id={`setup-${key}`}
               pending={pending === key}
-              disabled={locked}
+              disabled={locked && pending !== key}
               {...setting}
             />
           ))}

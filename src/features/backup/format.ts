@@ -142,7 +142,7 @@ export function errorCopy(messageCode: string) {
     },
     audio_conversion_failed: {
       title: "M4A로 변환하지 못했습니다",
-      detail: "백업된 WAV와 외장 디스크 원본은 그대로 있습니다. 로그를 확인해 주세요.",
+      detail: "백업된 WAV와 녹음기의 원본은 그대로 있습니다. 로그를 확인해 주세요.",
     },
     artifact_validation_failed: {
       title: "변환된 M4A를 검증하지 못했습니다",
@@ -163,6 +163,31 @@ export function errorCopy(messageCode: string) {
     proposal_invalidated: {
       title: "휴지통 이동 대상이 변경됐습니다",
       detail: "원본은 그대로 있습니다. 백업과 원본 검증을 다시 실행해 주세요.",
+    },
+    invalid_rule: {
+      title: "규칙을 사용할 수 없습니다",
+      detail: "같은 이름의 규칙이 있는지, 입력한 패턴이 올바른지 확인해 주세요.",
+    },
+    rule_conflict: {
+      title: "녹음기에 맞는 규칙이 여러 개입니다",
+      detail: "설정에서 이 녹음기에 맞는 규칙을 하나만 남겨 주세요. 그때까지 백업하지 않습니다.",
+    },
+    destination_invalid: {
+      title: "이 폴더에는 백업할 수 없습니다",
+      detail: "디스크 최상위나 연결된 녹음기 안이 아닌 폴더를 선택해 주세요.",
+    },
+    destination_unavailable: {
+      title: "백업 폴더나 그 안의 백업 파일을 찾을 수 없습니다",
+      detail:
+        "원본은 그대로 있습니다. 백업 디스크가 연결되어 있고 백업 파일이 제자리에 있는지 확인해 주세요.",
+    },
+    operation_busy: {
+      title: "다른 작업이 진행 중입니다",
+      detail: "진행 중인 작업이 끝난 뒤 다시 시도해 주세요.",
+    },
+    open_logs_failed: {
+      title: "로그를 열지 못했습니다",
+      detail: "로그 폴더 권한을 확인한 뒤 다시 시도해 주세요.",
     },
     setting_save_failed: {
       title: "설정을 저장하지 못했습니다",
@@ -227,6 +252,14 @@ export function errorCopy(messageCode: string) {
     transcription_failed: {
       title: "녹음을 전사하지 못했습니다",
       detail: "로그를 확인한 뒤 '지금 전사'로 다시 시도해 주세요.",
+    },
+    translation_unavailable: {
+      title: "Ollama에 연결하지 못했습니다",
+      detail: "Ollama가 실행 중인지, 번역 설정의 주소가 맞는지 확인해 주세요. 전사는 저장했습니다.",
+    },
+    translation_failed: {
+      title: "전사한 내용을 번역하지 못했습니다",
+      detail: "Ollama에 그 이름의 모델이 있는지 확인해 주세요. 전사는 저장했습니다.",
     },
     transcription_output_failed: {
       title: "전사 결과를 저장하지 못했습니다",

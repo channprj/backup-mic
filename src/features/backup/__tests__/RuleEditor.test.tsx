@@ -33,6 +33,7 @@ function renderEditor() {
       rule={null}
       artifactFormat="m4a"
       connectedVolumeNames={["ZOOM_TEST"]}
+      takenNames={[]}
       busy={false}
       onCancel={vi.fn()}
       onSave={onSave}
@@ -60,7 +61,7 @@ function fillValidRule() {
   fireEvent.change(screen.getByLabelText("규칙 이름"), {
     target: { value: "Zoom H1n" },
   });
-  fireEvent.change(screen.getByLabelText("볼륨 이름 glob"), {
+  fireEvent.change(screen.getByLabelText("디스크 이름 glob"), {
     target: { value: "ZOOM_*" },
   });
   fireEvent.change(screen.getByLabelText("필수 경로 glob 1"), {
@@ -85,10 +86,11 @@ describe("RuleEditor", () => {
     const onSave = vi.fn().mockResolvedValue(undefined);
     render(
       <RuleEditor
-      open
+        open
         rule={lockedDjiRule}
         artifactFormat="m4a"
         connectedVolumeNames={[]}
+        takenNames={[]}
         busy={false}
         onCancel={vi.fn()}
         onSave={onSave}
@@ -120,9 +122,11 @@ describe("RuleEditor", () => {
 
     const select = screen.getByRole("combobox", { name: "날짜 폴더 구조" });
     expect(select).toHaveValue("year_month_day");
-    expect(
-      screen.getAllByRole("option").map((option) => option.textContent),
-    ).toEqual(["YYYY/MM/DD/", "YYYY/MM/", "YYMMDD/"]);
+    expect(screen.getAllByRole("option").map((option) => option.textContent)).toEqual([
+      "YYYY/MM/DD/",
+      "YYYY/MM/",
+      "YYMMDD/",
+    ]);
   });
 
   it("previews and saves ordered repeatable patterns", async () => {
@@ -131,29 +135,24 @@ describe("RuleEditor", () => {
 
     const { year, month, day, compact } = previewDate();
     expect(
-      screen.getByText(
-        `Zoom H1n/${year}/${month}/${day}/${compact}-zoom-ZOOM0001-field.m4a`,
-      ),
+      screen.getByText(`Zoom H1n/${year}/${month}/${day}/${compact}-zoom-ZOOM0001-field.m4a`),
     ).toBeInTheDocument();
 
     fireEvent.change(screen.getByRole("combobox", { name: "날짜 폴더 구조" }), {
       target: { value: "year_month" },
     });
     expect(
-      screen.getByText(
-        `Zoom H1n/${year}/${month}/${compact}-zoom-ZOOM0001-field.m4a`,
-      ),
+      screen.getByText(`Zoom H1n/${year}/${month}/${compact}-zoom-ZOOM0001-field.m4a`),
     ).toBeInTheDocument();
     fireEvent.change(screen.getByRole("combobox", { name: "날짜 폴더 구조" }), {
       target: { value: "year_month_day" },
     });
-    expect(
-      screen.getByRole("button", { name: "필수 경로 glob 1 제거" }),
-    ).not.toHaveAttribute("tabindex", "-1");
-
-    fireEvent.click(
-      screen.getByRole("button", { name: "연결된 디스크에서 테스트" }),
+    expect(screen.getByRole("button", { name: "필수 경로 glob 1 제거" })).not.toHaveAttribute(
+      "tabindex",
+      "-1",
     );
+
+    fireEvent.click(screen.getByRole("button", { name: "연결된 녹음기로 테스트" }));
     await waitFor(() => expect(onTest).toHaveBeenCalledOnce());
     expect(await screen.findByText("ZOOM_TEST · 3개 파일")).toBeInTheDocument();
 
@@ -175,10 +174,11 @@ describe("RuleEditor", () => {
   it("shows a profile-aware DJI source and WAV result", () => {
     render(
       <RuleEditor
-      open
+        open
         rule={lockedDjiRule}
         artifactFormat="wav"
         connectedVolumeNames={[]}
+        takenNames={[]}
         busy={false}
         onCancel={vi.fn()}
         onSave={vi.fn()}
@@ -187,9 +187,7 @@ describe("RuleEditor", () => {
     );
     const { year, month, day, compact } = previewDate();
 
-    expect(
-      screen.getByText(`TX01_MIC001_${year}${month}${day}_120000.WAV`),
-    ).toBeInTheDocument();
+    expect(screen.getByText(`TX01_MIC001_${year}${month}${day}_120000.WAV`)).toBeInTheDocument();
     expect(
       screen.getByText(
         `DJI Mic Mini 2S/${year}/${month}/${day}/${compact}-T01_MIC001_${year}${month}${day}_120000.wav`,
@@ -198,7 +196,7 @@ describe("RuleEditor", () => {
   });
 
   for (const [label, value, message] of [
-    ["볼륨 이름 glob", "[abc", "올바른 glob 패턴을 입력해 주세요"],
+    ["디스크 이름 glob", "[abc", "올바른 glob 패턴을 입력해 주세요"],
     ["파일명 서픽스", "/private", "경로 구분자는 사용할 수 없습니다"],
     ["규칙 이름", "x".repeat(65), "64자 이하로 입력해 주세요"],
   ]) {
@@ -206,9 +204,7 @@ describe("RuleEditor", () => {
       const { onSave, onTest } = renderEditor();
       fillValidRule();
       fireEvent.change(screen.getByLabelText(label), { target: { value } });
-      fireEvent.click(
-        screen.getByRole("button", { name: "연결된 디스크에서 테스트" }),
-      );
+      fireEvent.click(screen.getByRole("button", { name: "연결된 녹음기로 테스트" }));
       fireEvent.click(screen.getByRole("button", { name: "규칙 저장" }));
       expect((await screen.findAllByText(message)).length).toBeGreaterThan(0);
       expect(onSave).not.toHaveBeenCalled();
@@ -219,13 +215,9 @@ describe("RuleEditor", () => {
   it("requires at least one backup pattern", async () => {
     const { onSave, onTest } = renderEditor();
     fillValidRule();
-    fireEvent.click(
-      screen.getByRole("button", { name: "백업 파일 glob 1 제거" }),
-    );
+    fireEvent.click(screen.getByRole("button", { name: "백업 파일 glob 1 제거" }));
     fireEvent.click(screen.getByRole("button", { name: "규칙 저장" }));
-    expect(
-      await screen.findByText("백업 파일 glob을 하나 이상 추가해 주세요"),
-    ).toBeInTheDocument();
+    expect(await screen.findByText("백업 파일 glob을 하나 이상 추가해 주세요")).toBeInTheDocument();
     expect(onSave).not.toHaveBeenCalled();
     expect(onTest).not.toHaveBeenCalled();
   });
@@ -235,12 +227,8 @@ describe("RuleEditor", () => {
     fillValidRule();
     onTest.mockRejectedValueOnce({ message_code: "invalid_rule" });
 
-    fireEvent.click(
-      screen.getByRole("button", { name: "연결된 디스크에서 테스트" }),
-    );
+    fireEvent.click(screen.getByRole("button", { name: "연결된 녹음기로 테스트" }));
 
-    expect(
-      await screen.findByText("규칙을 테스트하지 못했습니다"),
-    ).toBeInTheDocument();
+    expect(await screen.findByText("규칙을 테스트하지 못했습니다")).toBeInTheDocument();
   });
 });

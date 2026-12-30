@@ -40,10 +40,17 @@ import {
   retirementOutcomeLabel,
 } from "./format";
 
+/** Phases that come before anything is copied, when there is nothing to count yet. */
+const findingPhases: ReadonlyArray<AppSnapshot["phase"]> = [
+  "detecting",
+  "scanning",
+  "checking_capacity",
+];
+
 export function ActiveStatus({ snapshot }: { snapshot: AppSnapshot }) {
   const progress = snapshot.overall_progress;
   const waitingForDevice = isWaitingForDevice(snapshot);
-  const findingFiles = ["detecting", "scanning", "checking_capacity"].includes(snapshot.phase);
+  const findingFiles = findingPhases.includes(snapshot.phase);
   return (
     <Card className={enter}>
       <CardHeader>
@@ -51,7 +58,7 @@ export function ActiveStatus({ snapshot }: { snapshot: AppSnapshot }) {
         <CardDescription>
           {waitingForDevice
             ? "녹음기를 연결하면 백업을 자동으로 시작합니다."
-            : "완료될 때까지 녹음기를 연결해 두세요"}
+            : "완료될 때까지 녹음기를 연결해 두세요."}
         </CardDescription>
         <CardAction
           className={cn(
@@ -109,7 +116,7 @@ export function StageSequence({ snapshot }: { snapshot: AppSnapshot }) {
         snapshot.artifact_format === "m4a" ||
         stage === visibleStage) &&
       (!retirementStages.has(stage) ||
-        snapshot.retirement_mode === "automatic" ||
+        (snapshot.retirement_mode === "automatic" && snapshot.artifact_format === "m4a") ||
         retirementStages.has(visibleStage ?? "")),
   );
   const activeIndex = stages.findIndex(([stage]) => stage === visibleStage);
@@ -171,12 +178,14 @@ export function SettledStatus({
         ? "녹음기 연결됨"
         : "연결 대기 중";
   const description = complete
-    ? "모든 파일의 크기와 SHA-256이 일치합니다"
+    ? "모든 파일의 크기와 SHA-256이 일치합니다."
     : nothingNew
-      ? "기존 백업도 다시 검증했습니다"
+      ? "기존 백업도 다시 검증했습니다."
       : mountedIdle
-        ? "지금 백업을 눌러 새 녹음을 확인하세요"
-        : "녹음기를 연결하면 자동으로 백업합니다";
+        ? "지금 백업을 눌러 새 녹음을 확인하세요."
+        : snapshot.settings.automatic_backup
+          ? "녹음기를 연결하면 자동으로 백업합니다."
+          : "녹음기를 연결한 뒤 지금 백업을 눌러 주세요.";
   const Icon = verified ? ShieldCheckIcon : UsbIcon;
   return (
     <Card className={enter}>
@@ -202,7 +211,9 @@ export function SettledStatus({
           <Fact label="최근 완료" value={formatCompactTime(snapshot.last_success_at) ?? "—"} />
         </dl>
         {snapshot.settings.m4a_conversion ? null : (
-          <p className="pt-3 text-xs text-muted-foreground">외장 디스크 원본을 유지합니다</p>
+          <p className="pt-3 text-xs text-muted-foreground">
+            M4A 변환이 꺼져 있어 원본은 녹음기에 그대로 둡니다.
+          </p>
         )}
       </CardContent>
     </Card>
@@ -291,7 +302,7 @@ function RecorderRow({
 }: {
   source: SourceSnapshot;
   active: boolean;
-  /** With one recorder the overall bar already says it, so only several get a bar each. */
+  /** With one recorder the card above already counts it, so only several get their own count. */
   showProgress: boolean;
   pending: string | null;
   /** Given only while Rust says this recorder's originals may go to the Trash. */
@@ -299,19 +310,24 @@ function RecorderRow({
 }) {
   const { progress, volume_name: name } = source;
   const retirement = retirementOutcomeLabel(source.retirement_outcome);
-  const running = showProgress && source.mounted && progress.percent < 100;
+  const finding = active && findingPhases.includes(source.phase);
+  const running = showProgress && source.mounted && !finding && progress.percent < 100;
   const state = !source.mounted
     ? "연결 안 됨"
     : (retirement ??
       (source.phase === "error" || source.phase === "partial_failure"
         ? "확인 필요"
-        : progress.percent === 100
-          ? "검증 완료"
-          : active
-            ? `${progress.percent}%`
-            : "연결됨"));
+        : finding
+          ? "확인 중"
+          : progress.percent === 100
+            ? "검증 완료"
+            : showProgress
+              ? `${progress.percent}%`
+              : active
+                ? "백업 중"
+                : "연결됨"));
   return (
-    <Item role="listitem" size="sm">
+    <Item role="listitem">
       <ItemMedia variant="icon" className={source.mounted ? undefined : "text-muted-foreground"}>
         <MicIcon aria-hidden="true" />
       </ItemMedia>
@@ -332,13 +348,13 @@ function RecorderRow({
             onClick={() => void onPrepareTrash(source.source_id)}
           >
             {pending === `prepare-${source.source_id}` ? <Spinner /> : <Trash2Icon />}
-            원본 정리
+            휴지통으로 이동
           </Button>
-        ) : (
+        ) : progress.total_files > 0 && (!active || (showProgress && !finding)) ? (
           <span className="text-xs text-muted-foreground tabular-nums">
             {progress.verified_files}/{progress.total_files}개
           </span>
-        )}
+        ) : null}
       </ItemActions>
       {running ? (
         <ItemFooter>

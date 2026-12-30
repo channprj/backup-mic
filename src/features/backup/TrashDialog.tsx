@@ -45,8 +45,8 @@ export function TrashDialog({ proposal, busy, error, onOpenChange, onConfirm }: 
             className="grid grid-cols-3 gap-3 rounded-lg bg-foreground/5 px-3.5 py-3"
             aria-label="휴지통 이동 대상"
           >
-            <Fact label="세션" value={`${shown.session_count}개 세션`} />
-            <Fact label="녹음" value={`${shown.file_count}개 파일`} />
+            <Fact label="세션" value={`${shown.session_count}개`} />
+            <Fact label="녹음" value={`${shown.file_count}개`} />
             <Fact label="원본 용량" value={formatBytes(shown.byte_count)} />
           </dl>
         ) : null}

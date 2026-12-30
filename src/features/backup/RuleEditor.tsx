@@ -1,4 +1,4 @@
-import { useId, useMemo, useState, type ComponentProps } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type ComponentProps } from "react";
 import { ArrowDownIcon, CircleAlertIcon, PlusIcon, Trash2Icon, UsbIcon } from "lucide-react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -26,9 +26,12 @@ export interface RuleEditorProps {
   initialDraft?: BackupRuleDraft;
   artifactFormat: "wav" | "m4a";
   connectedVolumeNames: string[];
+  /** Names other rules use; Rust refuses a second one. */
+  takenNames: string[];
   busy: boolean;
   /** Why the last save failed. */
   failure?: ActionError | null;
+  onOpenLogs?: () => void;
   onCancel: () => void;
   onSave: (draft: BackupRuleDraft) => Promise<void>;
   onTest: (draft: BackupRuleDraft) => Promise<RuleTestResult>;
@@ -157,7 +160,9 @@ function validGlob(value: string) {
   return !escaped && stack.length === 0;
 }
 
-function validateDraft(draft: BackupRuleDraft) {
+const normalizedName = (name: string) => name.normalize("NFKC").toLowerCase().normalize("NFKC");
+
+function validateDraft(draft: BackupRuleDraft, takenNames: string[]) {
   const errors: Record<string, string> = {};
   const fields: Array<[keyof BackupRuleDraft, boolean]> = [
     ["name", true],
@@ -168,6 +173,9 @@ function validateDraft(draft: BackupRuleDraft) {
   for (const [key, required] of fields) {
     const error = componentError(String(draft[key]), required);
     if (error) errors[key] = error;
+  }
+  if (takenNames.some((name) => normalizedName(name) === normalizedName(draft.name))) {
+    errors.name = "같은 이름의 규칙이 이미 있습니다";
   }
   if (!validGlob(draft.volume_name_glob)) {
     errors.volume_name_glob = "올바른 glob 패턴을 입력해 주세요";
@@ -194,8 +202,10 @@ export function RuleEditor({
   initialDraft,
   artifactFormat,
   connectedVolumeNames,
+  takenNames,
   busy,
   failure,
+  onOpenLogs,
   onCancel,
   onSave,
   onTest,
@@ -207,6 +217,15 @@ export function RuleEditor({
   const [testing, setTesting] = useState(false);
   const formId = useId();
   const volumeListId = `${formId}-volumes`;
+  const fields = useRef<HTMLDivElement>(null);
+
+  // A refused save may be about a field that is scrolled out of sight.
+  useEffect(() => {
+    fields.current
+      ?.querySelector("[data-invalid=true]")
+      ?.querySelector<HTMLElement>("input, button")
+      ?.focus();
+  }, [errors]);
 
   const preview = useMemo(
     () => formatRulePreview(draft, Boolean(rule?.is_dji_preset), artifactFormat),
@@ -248,7 +267,7 @@ export function RuleEditor({
   }
 
   function validatedDraft() {
-    const nextErrors = validateDraft(draft);
+    const nextErrors = validateDraft(draft, takenNames);
     setErrors(nextErrors);
     return Object.keys(nextErrors).length === 0 ? draft : null;
   }
@@ -270,7 +289,10 @@ export function RuleEditor({
 
   function save() {
     const valid = validatedDraft();
-    if (valid && !busy) void onSave(valid);
+    if (!valid || busy) return;
+    setTestResult(null);
+    setTestError(false);
+    void onSave(valid);
   }
 
   const text = (
@@ -292,7 +314,7 @@ export function RuleEditor({
   const notice = testResult ? (
     <Alert className={enter}>
       <UsbIcon aria-hidden="true" />
-      <AlertTitle>연결된 디스크 테스트 결과</AlertTitle>
+      <AlertTitle>연결된 녹음기 테스트 결과</AlertTitle>
       <AlertDescription>
         {testResult.matched_volumes.length > 0 ? (
           <p>
@@ -320,10 +342,11 @@ export function RuleEditor({
     <EditorDialog
       open={open}
       title={rule ? "녹음기 규칙 편집" : "녹음기 규칙 추가"}
-      description="볼륨과 파일을 찾는 glob 규칙을 직접 입력합니다."
+      description="녹음기와 파일을 찾는 glob 규칙을 직접 입력합니다."
       busy={busy}
       notice={notice}
       failure={failure}
+      onOpenLogs={onOpenLogs}
       submitLabel="규칙 저장"
       submitDisabled={testing}
       extraAction={
@@ -334,103 +357,105 @@ export function RuleEditor({
           onClick={() => void runTest()}
         >
           {testing ? <Spinner /> : <UsbIcon />}
-          연결된 디스크에서 테스트
+          연결된 녹음기로 테스트
         </Button>
       }
       onClose={onCancel}
       onSubmit={save}
     >
-      <div className="grid grid-cols-2 items-start gap-x-4 gap-y-5">
-        <TextField label="규칙 이름" {...text("name")} />
-        <TextField label="볼륨 이름 glob" list={volumeListId} {...text("volume_name_glob")} />
-        <datalist id={volumeListId}>
-          {connectedVolumeNames.map((name) => (
-            <option key={name} value={name} />
-          ))}
-        </datalist>
-        <TextField label="보관 폴더 이름" {...text("archive_directory_name")} />
-        <Field className="gap-1.5">
-          <FieldLabel htmlFor={`${formId}-layout`}>날짜 폴더 구조</FieldLabel>
-          <NativeSelect
-            id={`${formId}-layout`}
-            className="w-full"
-            value={draft.date_folder_layout}
-            disabled={busy}
-            onChange={(event) => {
-              const layout = event.currentTarget.value as BackupRuleDraft["date_folder_layout"];
-              setDraft((current) => ({ ...current, date_folder_layout: layout }));
-            }}
-          >
-            {dateFolderLayouts.map(({ value, label }) => (
-              <NativeSelectOption key={value} value={value}>
-                {label}
-              </NativeSelectOption>
+      <div ref={fields} className="contents">
+        <div className="grid grid-cols-2 items-start gap-x-4 gap-y-5">
+          <TextField label="규칙 이름" {...text("name")} />
+          <TextField label="디스크 이름 glob" list={volumeListId} {...text("volume_name_glob")} />
+          <datalist id={volumeListId}>
+            {connectedVolumeNames.map((name) => (
+              <option key={name} value={name} />
             ))}
-          </NativeSelect>
-        </Field>
-        {rule?.archive_directory_locked ? (
-          <FieldDescription className="col-span-2 -mt-2">
-            보관 폴더나 날짜 구조를 바꾸면 검증된 기존 파일도 다음 백업 전에 새 구조로 안전하게
-            정리됩니다.
-          </FieldDescription>
-        ) : null}
-        <TextField label="파일명 프리픽스" {...text("filename_prefix")} />
-        <TextField label="파일명 서픽스" {...text("filename_suffix")} />
-      </div>
+          </datalist>
+          <TextField label="보관 폴더 이름" {...text("archive_directory_name")} />
+          <Field className="gap-1.5">
+            <FieldLabel htmlFor={`${formId}-layout`}>날짜 폴더 구조</FieldLabel>
+            <NativeSelect
+              id={`${formId}-layout`}
+              className="w-full"
+              value={draft.date_folder_layout}
+              disabled={busy}
+              onChange={(event) => {
+                const layout = event.currentTarget.value as BackupRuleDraft["date_folder_layout"];
+                setDraft((current) => ({ ...current, date_folder_layout: layout }));
+              }}
+            >
+              {dateFolderLayouts.map(({ value, label }) => (
+                <NativeSelectOption key={value} value={value}>
+                  {label}
+                </NativeSelectOption>
+              ))}
+            </NativeSelect>
+          </Field>
+          {rule?.archive_directory_locked ? (
+            <FieldDescription className="col-span-2 -mt-2">
+              보관 폴더나 날짜 구조를 바꾸면 검증된 기존 파일도 다음 백업 전에 새 구조로 안전하게
+              정리됩니다.
+            </FieldDescription>
+          ) : null}
+          <TextField label="파일명 프리픽스" {...text("filename_prefix")} />
+          <TextField label="파일명 서픽스" {...text("filename_suffix")} />
+        </div>
 
-      <div
-        className="flex flex-col gap-1 rounded-lg bg-foreground/5 px-3.5 py-3"
-        aria-live="polite"
-      >
-        <span className="text-xs text-muted-foreground">파일 경로 미리보기</span>
-        <code className="text-xs">{preview.source}</code>
-        <ArrowDownIcon className="size-3.5 text-muted-foreground" aria-hidden="true" />
-        <code className="text-xs font-medium">{preview.result}</code>
-      </div>
+        <div
+          className="flex flex-col gap-1 rounded-lg bg-foreground/5 px-3.5 py-3"
+          aria-live="polite"
+        >
+          <span className="text-xs text-muted-foreground">파일 경로 미리보기</span>
+          <code className="text-xs">{preview.source}</code>
+          <ArrowDownIcon className="size-3.5 text-muted-foreground" aria-hidden="true" />
+          <code className="text-xs font-medium">{preview.result}</code>
+        </div>
 
-      {(Object.keys(patternLabels) as PatternKey[]).map((key) => (
-        <FieldSet key={key} className="gap-2">
-          <FieldLegend variant="label" className="mb-2">
-            {patternLabels[key]}
-          </FieldLegend>
-          {draft[key].map((pattern, index) => (
-            <div className="flex items-center gap-1.5" key={`${key}-${index}`}>
-              <Input
-                className="font-mono"
-                aria-label={`${patternLabels[key]} ${index + 1}`}
-                spellCheck={false}
-                value={pattern}
-                disabled={busy}
-                aria-invalid={Boolean(errors[key])}
-                onChange={(event) => updatePattern(key, index, event.currentTarget.value)}
-              />
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon"
-                aria-label={`${patternLabels[key]} ${index + 1} 제거`}
-                title="제거"
-                disabled={busy}
-                onClick={() => removePattern(key, index)}
-              >
-                <Trash2Icon />
-              </Button>
-            </div>
-          ))}
-          <FieldError>{errors[key]}</FieldError>
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            className="self-start"
-            disabled={busy || draft[key].length >= 32}
-            onClick={() => addPattern(key)}
-          >
-            <PlusIcon />
-            {patternLabels[key].replace(" glob", "")} 추가
-          </Button>
-        </FieldSet>
-      ))}
+        {(Object.keys(patternLabels) as PatternKey[]).map((key) => (
+          <FieldSet key={key} className="gap-2" data-invalid={errors[key] ? true : undefined}>
+            <FieldLegend variant="label" className="mb-2">
+              {patternLabels[key]}
+            </FieldLegend>
+            {draft[key].map((pattern, index) => (
+              <div className="flex items-center gap-1.5" key={`${key}-${index}`}>
+                <Input
+                  className="font-mono"
+                  aria-label={`${patternLabels[key]} ${index + 1}`}
+                  spellCheck={false}
+                  value={pattern}
+                  disabled={busy}
+                  aria-invalid={Boolean(errors[key])}
+                  onChange={(event) => updatePattern(key, index, event.currentTarget.value)}
+                />
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon"
+                  aria-label={`${patternLabels[key]} ${index + 1} 제거`}
+                  title="제거"
+                  disabled={busy}
+                  onClick={() => removePattern(key, index)}
+                >
+                  <Trash2Icon />
+                </Button>
+              </div>
+            ))}
+            <FieldError>{errors[key]}</FieldError>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="self-start"
+              disabled={busy || draft[key].length >= 32}
+              onClick={() => addPattern(key)}
+            >
+              <PlusIcon />
+              {patternLabels[key].replace(" glob", "")} 추가
+            </Button>
+          </FieldSet>
+        ))}
+      </div>
 
       <Field orientation="horizontal" className="gap-4">
         <FieldContent className="gap-0.5">

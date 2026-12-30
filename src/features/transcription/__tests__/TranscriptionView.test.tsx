@@ -99,7 +99,7 @@ describe("TranscriptionView", () => {
       screen.getByRole("switch", { name: "백업 후 자동 전사" }),
     ).not.toBeChecked();
     expect(
-      screen.getByRole("radio", { name: "Medium (기본값)" }),
+      screen.getByRole("radio", { name: "Medium, 기본값" }),
     ).toBeChecked();
     expect(screen.getByText(/다운로드 필요$/)).toBeInTheDocument();
     expect(
@@ -119,6 +119,44 @@ describe("TranscriptionView", () => {
     fireEvent.click(screen.getByRole("button", { name: /^다른 모델 \d+개 보기$/ }));
     fireEvent.click(screen.getByRole("radio", { name: "Large v3 Turbo" }));
     expect(actions.selectWhisperModel).toHaveBeenCalledWith("large-v3-turbo");
+  });
+
+  it("keeps a chosen model where it was while every model is in view", async () => {
+    const { actions } = renderView();
+    actions.selectWhisperModel.mockResolvedValueOnce(
+      next(fresh, {
+        selected_model: { ...fresh.selected_model, id: "small", label: "Small" },
+      }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: /^다른 모델 \d+개 보기$/ }));
+    const small = screen.getByRole("radio", { name: "Small" });
+    small.focus();
+    fireEvent.click(small);
+    await waitFor(() => expect(small).toBeChecked());
+    await waitFor(() => expect(screen.queryByLabelText("Small 선택 중")).not.toBeInTheDocument());
+    expect(small).toBeInTheDocument();
+    expect(small).toHaveFocus();
+  });
+
+  it("shows only the changed option as saving and keeps focus on it", async () => {
+    const { actions } = renderView();
+    let finish: (value: TranscriptionSnapshot) => void = () => {};
+    actions.saveTranscriptionOptions.mockReturnValueOnce(
+      new Promise<TranscriptionSnapshot>((resolve) => {
+        finish = resolve;
+      }),
+    );
+    const existing = screen.getByRole("switch", { name: "이전에 백업한 녹음도 전사" });
+    existing.focus();
+    fireEvent.click(existing);
+    expect(screen.getAllByLabelText(/저장 중$/)).toHaveLength(1);
+    expect(screen.getByLabelText("이전에 백업한 녹음도 전사 저장 중")).toBeInTheDocument();
+    expect(existing).toHaveFocus();
+    expect(screen.getByLabelText("언어")).toBeDisabled();
+
+    finish(next(fresh, { include_existing_recordings: true }));
+    await waitFor(() => expect(screen.getByLabelText("언어")).toBeEnabled());
+    expect(screen.queryByLabelText(/저장 중$/)).not.toBeInTheDocument();
   });
 
   it("puts the switch back and explains when enabling fails", async () => {

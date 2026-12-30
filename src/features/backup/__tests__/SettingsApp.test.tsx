@@ -62,7 +62,7 @@ describe("SettingsView", () => {
     fireEvent.click(screen.getByRole("button", { name: "백업 폴더 변경" }));
 
     expect(await screen.findByText("/Volumes/Archive/Backup Mic")).toBeInTheDocument();
-    expect(screen.getByRole("status")).toHaveTextContent("백업 폴더가 변경되었습니다");
+    expect(screen.getByRole("status")).toHaveTextContent("백업 폴더를 변경했습니다.");
   });
 
   it("keeps the current path and never reports success after cancellation or failure", async () => {
@@ -189,7 +189,7 @@ describe("SettingsView", () => {
     unmount();
 
     render(<SettingsView snapshot={{ ...complete, setting_applies_next_run: true }} actions={actions} />);
-    expect(screen.getByText("다음 백업부터 적용됩니다")).toBeInTheDocument();
+    expect(screen.getByText("다음 백업부터 적용됩니다.")).toBeInTheDocument();
   });
 
   it("opens a duplicate as a new editable rule and replaces the snapshot after save", async () => {
@@ -234,6 +234,45 @@ describe("SettingsView", () => {
     expect(screen.getByLabelText("파일명 프리픽스"), "an abandoned edit is gone").toHaveValue(
       complete.backup_rules.find(({ name }) => name === "Zoom H1n")?.filename_prefix,
     );
+  });
+
+  it("shows a test result even after a save was refused", async () => {
+    const { actions } = renderSettings();
+    actions.saveBackupRule.mockRejectedValueOnce({ message_code: "invalid_rule" });
+    fireEvent.click(screen.getByRole("button", { name: "Zoom H1n 편집" }));
+    fireEvent.click(screen.getByRole("button", { name: "규칙 저장" }));
+    const dialog = within(screen.getByRole("dialog", { name: "녹음기 규칙 편집" }));
+    expect(await dialog.findByRole("alert")).toHaveTextContent("같은 이름의 규칙이 있는지");
+
+    fireEvent.click(dialog.getByRole("button", { name: "연결된 녹음기로 테스트" }));
+    expect(await dialog.findByText("연결된 녹음기 테스트 결과")).toBeInTheDocument();
+    expect(dialog.queryByText("규칙을 저장하지 못했습니다")).not.toBeInTheDocument();
+  });
+
+  it("refuses a second rule with the same name and puts focus on it", () => {
+    const { actions } = renderSettings();
+    fireEvent.click(screen.getByRole("button", { name: "Zoom H1n 복제" }));
+    const name = screen.getByLabelText("규칙 이름");
+    fireEvent.change(name, { target: { value: "zoom h1n" } });
+    fireEvent.click(screen.getByRole("button", { name: "규칙 저장" }));
+    expect(screen.getByText("같은 이름의 규칙이 이미 있습니다")).toBeInTheDocument();
+    expect(name).toHaveFocus();
+    expect(actions.saveBackupRule).not.toHaveBeenCalled();
+  });
+
+  it("returns focus to the button that opened a dialog", async () => {
+    renderSettings();
+    const open = screen.getByRole("button", { name: "Zoom H1n 편집" });
+    open.focus();
+    fireEvent.click(open);
+    fireEvent.click(screen.getByRole("button", { name: "취소" }));
+    await waitFor(() => expect(open).toHaveFocus());
+
+    const trash = screen.getByRole("switch", { name: "백업 후 휴지통으로 이동" });
+    trash.focus();
+    fireEvent.click(trash);
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "취소" }));
+    await waitFor(() => expect(trash).toHaveFocus());
   });
 
   it("says originals stay put when conversion is off but automatic Trash is on", () => {

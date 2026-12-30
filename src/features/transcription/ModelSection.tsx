@@ -1,14 +1,13 @@
 import { useState, type ReactNode } from "react";
-import { ChevronDownIcon, DownloadIcon, FileUpIcon } from "lucide-react";
+import { DownloadIcon, FileUpIcon, SquareIcon } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Field, FieldContent, FieldDescription, FieldLabel } from "@/components/ui/field";
 import { Progress } from "@/components/ui/progress";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
-import { cn } from "@/lib/utils";
+import { Spinner } from "@/components/ui/spinner";
 import { formatBytes } from "../backup/format";
-import { SettingField, SettingsSection } from "../backup/SettingsControls";
+import { FoldedRows, SettingField, SettingsSection } from "../backup/SettingsControls";
 import type { TranscriptionSnapshot, WhisperModel } from "./contracts";
 import { FolderSetting } from "./FolderSetting";
 import { defaultModelId, lightModelId } from "./options";
@@ -29,14 +28,17 @@ export function ModelSection({
   persistence: ReturnType<typeof useTranscriptionPersistence>;
 }) {
   const { view, pending } = persistence;
+  const saving = pending.get("model");
   const selected = view.selected_model;
-  const [expanded, setExpanded] = useState(false);
-  const isListed = (model: WhisperModel) =>
+  const inShortList = (model: WhisperModel) =>
     model.installed ||
     model.id === selected.id ||
     model.id === view.download?.model_id ||
     model.id === defaultModelId ||
     model.id === lightModelId;
+  // While every model is in view, choosing one must not move its row away from the pointer.
+  const [heldList, setHeldList] = useState<ReadonlySet<string> | null>(null);
+  const isListed = (model: WhisperModel) => heldList?.has(model.id) ?? inShortList(model);
   const others = view.models.filter((model) => !isListed(model));
 
   const row = (model: WhisperModel) => (
@@ -45,7 +47,8 @@ export function ModelSection({
       model={model}
       selected={selected.source === "catalog" && selected.id === model.id}
       download={view.download}
-      downloadPending={pending.has("download")}
+      saving={saving === model.id}
+      downloadPending={pending.get("download") ?? null}
       onDownload={() => void persistence.download(model.id)}
       onCancel={() => void persistence.cancelDownload()}
     />
@@ -60,8 +63,13 @@ export function ModelSection({
       <RadioGroup
         className="gap-0 divide-y"
         aria-label="Whisper 모델"
-        value={selected.source === "custom" ? customModel : (selected.id ?? "")}
-        disabled={pending.has("model")}
+        value={
+          saving && saving !== "file"
+            ? saving
+            : selected.source === "custom"
+              ? customModel
+              : (selected.id ?? "")
+        }
         onValueChange={(id) => void persistence.selectModel(id)}
       >
         {selected.source === "custom" ? (
@@ -77,32 +85,27 @@ export function ModelSection({
         ) : null}
         {view.models.filter(isListed).map(row)}
         {others.length > 0 ? (
-          <Collapsible open={expanded} onOpenChange={setExpanded}>
-            <CollapsibleTrigger asChild>
-              <Button
-                variant="ghost"
-                className="h-10 w-full justify-between rounded-none px-4 has-[>svg]:px-4 font-normal text-muted-foreground active:scale-100"
-              >
-                {expanded ? "다른 모델 접기" : `다른 모델 ${others.length}개 보기`}
-                <ChevronDownIcon
-                  className={cn("transition-transform duration-200", expanded && "rotate-180")}
-                />
-              </Button>
-            </CollapsibleTrigger>
-            <CollapsibleContent className="overflow-hidden data-[state=closed]:animate-collapsible-up data-[state=open]:animate-collapsible-down">
-              <div className="divide-y border-t">{others.map(row)}</div>
-            </CollapsibleContent>
-          </Collapsible>
+          <FoldedRows
+            label={`다른 모델 ${others.length}개 보기`}
+            openLabel="다른 모델 접기"
+            onOpenChange={(open) =>
+              setHeldList(
+                open ? new Set(view.models.filter(inShortList).map(({ id }) => id)) : null,
+              )
+            }
+          >
+            {others.map(row)}
+          </FoldedRows>
         ) : null}
       </RadioGroup>
       <SettingField
         label="모델 파일 직접 선택"
         description="이미 가지고 있는 whisper.cpp ggml 모델(.bin)을 사용합니다."
-        pending={pending.has("model")}
+        pending={saving === "file"}
       >
         <Button
           variant="outline"
-          disabled={pending.has("model")}
+          disabled={saving !== undefined}
           onClick={() => void persistence.chooseCustomModel()}
         >
           <FileUpIcon />
@@ -125,6 +128,7 @@ export function ModelSection({
 function ModelRow({
   model,
   selected,
+  saving,
   download,
   downloadPending,
   onDownload,
@@ -132,8 +136,10 @@ function ModelRow({
 }: {
   model: WhisperModel;
   selected: boolean;
+  saving: boolean;
   download: TranscriptionSnapshot["download"];
-  downloadPending: boolean;
+  /** The model whose download is being started or stopped. */
+  downloadPending: string | null;
   onDownload: () => void;
   onCancel: () => void;
 }) {
@@ -142,12 +148,18 @@ function ModelRow({
     received === null || !download
       ? null
       : Math.min(100, Math.floor((received / download.total_bytes) * 100));
-  const label = `${model.label}${model.id === defaultModelId ? " (기본값)" : ""}`;
   return (
     <ModelField
       value={model.id}
-      label={label}
-      hint={model.id === lightModelId ? "메모리 절약" : undefined}
+      label={model.label}
+      badge={
+        model.id === defaultModelId
+          ? "기본값"
+          : model.id === lightModelId
+            ? "메모리 절약"
+            : undefined
+      }
+      saving={saving}
       description={
         percent !== null && received !== null
           ? `${formatBytes(received)} / ${formatBytes(model.byte_count)} · ${percent}%`
@@ -177,9 +189,10 @@ function ModelRow({
           variant="outline"
           size="sm"
           aria-label={`${model.label} 다운로드 중단`}
-          disabled={downloadPending}
+          disabled={downloadPending !== null}
           onClick={onCancel}
         >
+          {downloadPending ? <Spinner /> : <SquareIcon />}
           중단
         </Button>
       ) : (
@@ -187,10 +200,10 @@ function ModelRow({
           variant={selected ? "default" : "outline"}
           size="sm"
           aria-label={`${model.label} 다운로드`}
-          disabled={download !== null || downloadPending}
+          disabled={download !== null || downloadPending !== null}
           onClick={onDownload}
         >
-          <DownloadIcon />
+          {downloadPending === model.id ? <Spinner /> : <DownloadIcon />}
           다운로드
         </Button>
       )}
@@ -201,14 +214,16 @@ function ModelRow({
 function ModelField({
   value,
   label,
-  hint,
+  badge,
+  saving = false,
   description,
   progress,
   children,
 }: {
   value: string;
   label: string;
-  hint?: string;
+  badge?: string;
+  saving?: boolean;
   description: string;
   progress?: ReactNode;
   children: ReactNode;
@@ -219,17 +234,25 @@ function ModelField({
       orientation="horizontal"
       className="px-4 py-2.5 has-[>[data-slot=field-content]]:items-center"
     >
-      <RadioGroupItem value={value} id={id} aria-label={label} aria-describedby={`${id}-detail`} />
+      <RadioGroupItem
+        value={value}
+        id={id}
+        aria-label={badge ? `${label}, ${badge}` : label}
+        aria-describedby={`${id}-detail`}
+      />
       <FieldContent className="min-w-0 gap-0.5">
         <FieldLabel htmlFor={id}>
           {label}
-          {hint ? <span className="font-normal text-success">{hint}</span> : null}
+          {badge ? <Badge variant="secondary">{badge}</Badge> : null}
         </FieldLabel>
         <FieldDescription id={`${id}-detail`} className="tabular-nums">
           {description}
         </FieldDescription>
         {progress}
       </FieldContent>
+      {saving ? (
+        <Spinner className="text-muted-foreground" aria-label={`${label} 선택 중`} />
+      ) : null}
       {children}
     </Field>
   );

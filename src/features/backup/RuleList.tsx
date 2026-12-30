@@ -122,7 +122,7 @@ export function RuleList({
                 {rule.archived ? <Badge variant="outline">보관됨</Badge> : null}
               </ItemTitle>
               <ItemDescription>
-                {rule.volume_name_glob === "*" ? "모든 디스크" : rule.volume_name_glob} ·{" "}
+                {rule.volume_name_glob === "*" ? "모든 녹음기" : rule.volume_name_glob} ·{" "}
                 {rule.backup_file_globs.join(", ")}
               </ItemDescription>
               <ItemDescription className="font-mono">

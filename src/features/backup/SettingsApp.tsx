@@ -50,7 +50,13 @@ export function SettingsApp() {
     <SettingsView
       snapshot={snapshot}
       actions={backupClient}
-      transcription={<TranscriptionPanel />}
+      transcription={
+        <TranscriptionPanel
+          onOpenLogs={
+            snapshot.current_log_available ? () => void backupClient.openLogs() : undefined
+          }
+        />
+      }
     />
   );
 }
@@ -78,6 +84,8 @@ export function SettingsView({
       value,
       forceMount: visited.has(value) || undefined,
       hidden: tab !== value,
+      // Its controls take focus themselves, so the panel is not a stop of its own.
+      tabIndex: -1,
       className:
         "flex min-h-0 flex-col data-[state=active]:animate-in data-[state=active]:fade-in-0 data-[state=active]:duration-200",
     }) as const;
@@ -140,6 +148,7 @@ function BackupSettings({ snapshot, actions }: { snapshot: AppSnapshot; actions:
     restoreDjiRule,
   } = useSettingsPersistence(snapshot, actions);
   const { settings } = viewSnapshot;
+  const openLogs = viewSnapshot.current_log_available ? () => void actions.openLogs() : undefined;
 
   function edit(rule: BackupRule | null, draft?: BackupRuleDraft) {
     setActionError(null);
@@ -157,10 +166,7 @@ function BackupSettings({ snapshot, actions }: { snapshot: AppSnapshot; actions:
     .find((outcome) => outcome === "이동 중단됨" || outcome === "일부만 이동됨");
 
   return (
-    <SettingsPane
-      failure={editing ? null : actionError}
-      onOpenLogs={viewSnapshot.current_log_available ? () => void actions.openLogs() : undefined}
-    >
+    <SettingsPane failure={editing ? null : actionError} onOpenLogs={openLogs}>
       <SettingsSection
         id="backup-settings-title"
         title="백업"
@@ -223,7 +229,7 @@ function BackupSettings({ snapshot, actions }: { snapshot: AppSnapshot; actions:
           }
         />
         {viewSnapshot.setting_applies_next_run ? (
-          <SettingNote>다음 백업부터 적용됩니다</SettingNote>
+          <SettingNote>다음 백업부터 적용됩니다.</SettingNote>
         ) : null}
       </SettingsSection>
 
@@ -270,7 +276,7 @@ function BackupSettings({ snapshot, actions }: { snapshot: AppSnapshot; actions:
       <SettingsSection
         id="general-settings-title"
         title="일반"
-        description="로그인할 때 실행할지와 백업 기록을 관리합니다."
+        description="앱을 언제 시작할지 정하고 로그를 확인합니다."
       >
         <SettingRow
           id="autostart"
@@ -282,16 +288,8 @@ function BackupSettings({ snapshot, actions }: { snapshot: AppSnapshot; actions:
             void persistSetting("autostart", enabled, () => actions.setAutostart(enabled))
           }
         />
-        <SettingField
-          label="백업 기록"
-          description="무엇을 언제 백업하고 검증했는지 남긴 로그입니다."
-        >
-          <Button
-            variant="outline"
-            aria-label="로그 열기"
-            disabled={!viewSnapshot.current_log_available}
-            onClick={() => void actions.openLogs()}
-          >
+        <SettingField label="로그" description="백업과 검증, 전사, 오류를 남긴 기록입니다.">
+          <Button variant="outline" aria-label="로그 열기" disabled={!openLogs} onClick={openLogs}>
             <FileTextIcon />
             로그 열기
           </Button>
@@ -311,13 +309,20 @@ function BackupSettings({ snapshot, actions }: { snapshot: AppSnapshot; actions:
               .map(({ volume_name }) => volume_name),
           ),
         ]}
+        takenNames={viewSnapshot.backup_rules
+          .filter(({ id, archived }) => !archived && id !== session.rule?.id)
+          .map(({ name }) => name)}
         busy={busyRuleId !== null}
         failure={actionError}
+        onOpenLogs={openLogs}
         onCancel={closeEditor}
         onSave={async (draft) => {
           if (await saveRule(draft)) setEditing(false);
         }}
-        onTest={actions.testBackupRule}
+        onTest={(draft) => {
+          setActionError(null);
+          return actions.testBackupRule(draft);
+        }}
       />
 
       <AutomaticTrashDialog

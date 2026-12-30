@@ -6,7 +6,9 @@ import type {
   TranscriptionOptions,
   TranscriptionSnapshot,
   TranslationSettings,
+  WhisperOptions,
 } from "./contracts";
+import { defaultWhisperOptions } from "./options";
 
 /** The parts of the view a pending write can cover; each disables its own controls. */
 export type PendingKey =
@@ -19,6 +21,13 @@ export type PendingKey =
   | "models_folder"
   | "download"
   | "queue";
+
+/** Whether a row is the one being saved, or has to wait for another one. */
+export type RowState = { pending: boolean; disabled: boolean };
+
+type OptionsChange = Partial<Omit<TranscriptionOptions, "whisper">> & {
+  whisper?: Partial<WhisperOptions>;
+};
 
 type EditableFields = Pick<
   TranscriptionSnapshot,
@@ -43,20 +52,27 @@ export function useTranscriptionPersistence(
   actions: TranscriptionActions,
 ) {
   const [view, setView] = useState(snapshot);
-  const [pending, setPending] = useState<Set<PendingKey>>(new Set());
+  // Each running write, with the control that started it.
+  const [pending, setPending] = useState<ReadonlyMap<PendingKey, string>>(new Map());
   const [actionError, setActionError] = useState<ActionError | null>(null);
 
   useEffect(() => {
     setView((current) => (snapshot.revision > current.revision ? snapshot : current));
   }, [snapshot]);
 
-  function markPending(key: PendingKey, value: boolean) {
+  function markPending(key: PendingKey, control: string | null) {
     setPending((current) => {
-      const next = new Set(current);
-      if (value) next.add(key);
-      else next.delete(key);
+      const next = new Map(current);
+      if (control === null) next.delete(key);
+      else next.set(key, control);
       return next;
     });
+  }
+
+  /** Settings written in one call lock together, but only the changed one shows it is saving. */
+  function rowState(key: PendingKey, control: string): RowState {
+    const saving = pending.get(key);
+    return { pending: saving === control, disabled: saving !== undefined && saving !== control };
   }
 
   async function run(
@@ -64,6 +80,7 @@ export function useTranscriptionPersistence(
     title: string,
     operation: () => Promise<TranscriptionSnapshot | void>,
     patch?: Partial<EditableFields>,
+    control: string = key,
   ) {
     if (pending.has(key)) return;
     const previous: Partial<EditableFields> = {};
@@ -71,7 +88,7 @@ export function useTranscriptionPersistence(
       Object.assign(previous, { [field]: view[field] });
     }
     setActionError(null);
-    markPending(key, true);
+    markPending(key, control);
     if (patch) setView((current) => ({ ...current, ...patch }));
     try {
       const persisted = await operation();
@@ -82,22 +99,30 @@ export function useTranscriptionPersistence(
       if (patch) setView((current) => ({ ...current, ...previous }));
       setActionError(describeError(error, { fallback: "setting_save_failed", title }));
     } finally {
-      markPending(key, false);
+      markPending(key, null);
     }
   }
 
-  function optionsWith(change: Partial<TranscriptionOptions>): TranscriptionOptions {
-    return {
+  function writeOptions(change: OptionsChange, control: string) {
+    const options: TranscriptionOptions = {
       include_existing_recordings: view.include_existing_recordings,
       formats: view.formats,
-      whisper: view.whisper,
       ...change,
+      whisper: { ...view.whisper, ...change.whisper },
     };
+    return run(
+      "options",
+      "전사 옵션을 저장하지 못했습니다",
+      () => actions.saveTranscriptionOptions(options),
+      options,
+      control,
+    );
   }
 
   return {
     view,
     pending,
+    rowState,
     actionError,
     clearError: () => setActionError(null),
     setEnabled: (enabled: boolean) =>
@@ -107,15 +132,10 @@ export function useTranscriptionPersistence(
         () => actions.setTranscriptionEnabled(enabled),
         { enabled },
       ),
-    saveOptions: (change: Partial<TranscriptionOptions>) => {
-      const options = optionsWith(change);
-      return run(
-        "options",
-        "전사 옵션을 저장하지 못했습니다",
-        () => actions.saveTranscriptionOptions(options),
-        options,
-      );
-    },
+    /** Saves one option; its name is the control that shows the save. */
+    saveOptions: (change: OptionsChange) =>
+      writeOptions(change, Object.keys(change.whisper ?? change)[0]),
+    resetWhisperOptions: () => writeOptions({ whisper: defaultWhisperOptions }, "reset"),
     /** Resolves to whether Rust accepted the dictionary, so an editor knows to close. */
     saveDictionary: async (enabled: boolean, entries: DictionaryEntry[]): Promise<boolean> => {
       let saved = false;
@@ -131,20 +151,36 @@ export function useTranscriptionPersistence(
           return persisted;
         },
         { dictionary_enabled: enabled, dictionary: entries },
+        enabled === view.dictionary_enabled ? "entries" : "enabled",
       );
       return saved;
     },
-    saveTranslation: (translation: TranslationSettings) =>
-      run(
+    saveTranslation: (change: Partial<TranslationSettings>) => {
+      const translation = { ...view.translation, ...change };
+      return run(
         "translation",
         "번역 설정을 저장하지 못했습니다",
         () => actions.saveTranslationSettings(translation),
         { translation },
-      ),
+        Object.keys(change)[0],
+      );
+    },
     selectModel: (modelId: string) =>
-      run("model", "모델을 선택하지 못했습니다", () => actions.selectWhisperModel(modelId)),
+      run(
+        "model",
+        "모델을 선택하지 못했습니다",
+        () => actions.selectWhisperModel(modelId),
+        undefined,
+        modelId,
+      ),
     chooseCustomModel: () =>
-      run("model", "모델 파일을 선택하지 못했습니다", () => actions.chooseCustomWhisperModel()),
+      run(
+        "model",
+        "모델 파일을 선택하지 못했습니다",
+        () => actions.chooseCustomWhisperModel(),
+        undefined,
+        "file",
+      ),
     chooseFolder: (folder: "output" | "models") =>
       run(`${folder}_folder`, "폴더를 변경하지 못했습니다", () =>
         actions.chooseTranscriptionFolder(folder),
@@ -158,8 +194,12 @@ export function useTranscriptionPersistence(
         actions.openTranscriptionFolder(folder),
       ),
     download: (modelId: string) =>
-      run("download", "모델을 다운로드하지 못했습니다", () =>
-        actions.downloadWhisperModel(modelId),
+      run(
+        "download",
+        "모델을 다운로드하지 못했습니다",
+        () => actions.downloadWhisperModel(modelId),
+        undefined,
+        modelId,
       ),
     cancelDownload: () =>
       run("download", "다운로드를 중단하지 못했습니다", () => actions.cancelWhisperModelDownload()),

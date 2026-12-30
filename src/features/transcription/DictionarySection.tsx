@@ -24,6 +24,7 @@ import {
   parseDictionaryAliases,
   parseDictionaryText,
 } from "./dictionary";
+import type { RowState } from "./useTranscriptionPersistence";
 
 type Editor = "entry" | "text";
 
@@ -37,16 +38,21 @@ const newEntry: DictionaryEntry = { id: "", term: "", aliases: [], enabled: true
 export function DictionarySection({
   enabled,
   entries,
-  pending,
+  busy,
+  row,
   failure,
+  onOpenLogs,
   onEditingChange,
   onSave,
 }: {
   enabled: boolean;
   entries: DictionaryEntry[];
-  pending: boolean;
+  busy: boolean;
+  /** The switch's own state. */
+  row: RowState;
   /** Why the last save failed; an open editor shows it. */
   failure: ActionError | null;
+  onOpenLogs?: () => void;
   onEditingChange: (editing: boolean) => void;
   onSave: (enabled: boolean, entries: DictionaryEntry[]) => Promise<boolean>;
 }) {
@@ -78,11 +84,11 @@ export function DictionarySection({
       description="자주 나오는 이름과 용어를 정식 표기로 맞춥니다. WakeNote 사전과 같은 형식입니다."
       action={
         <>
-          <Button variant="ghost" size="sm" disabled={pending} onClick={() => edit("text")}>
+          <Button variant="ghost" size="sm" disabled={busy} onClick={() => edit("text")}>
             <FilePenLineIcon />
             텍스트로 편집
           </Button>
-          <Button variant="outline" size="sm" disabled={pending} onClick={() => edit("entry")}>
+          <Button variant="outline" size="sm" disabled={busy} onClick={() => edit("entry")}>
             <PlusIcon />
             단어 추가
           </Button>
@@ -94,7 +100,7 @@ export function DictionarySection({
         label="사전 사용"
         description="정식 표기를 Whisper에 힌트로 주고, 별칭은 저장하기 전에 정식 표기로 바꿉니다."
         checked={enabled}
-        pending={pending && open === null}
+        {...row}
         onChange={(next) => void onSave(next, entries)}
       />
       <div className="px-4 py-3">
@@ -104,7 +110,7 @@ export function DictionarySection({
               <DictionaryChip
                 key={item.id}
                 entry={item}
-                disabled={pending}
+                disabled={busy}
                 onEdit={() => edit("entry", item)}
                 onDelete={() =>
                   void onSave(
@@ -125,8 +131,9 @@ export function DictionarySection({
         open={open === "entry"}
         entry={entry}
         entries={entries}
-        busy={pending}
+        busy={busy}
         failure={failure}
+        onOpenLogs={onOpenLogs}
         onClose={close}
         onSave={(next) => void save(next)}
       />
@@ -134,8 +141,9 @@ export function DictionarySection({
         key={`text-${session}`}
         open={open === "text"}
         entries={entries}
-        busy={pending}
+        busy={busy}
         failure={failure}
+        onOpenLogs={onOpenLogs}
         onClose={close}
         onSave={(next) => void save(next)}
       />
@@ -155,7 +163,7 @@ function DictionaryChip({
   onDelete: () => void;
 }) {
   const button =
-    "h-6 rounded-full outline-none transition-colors hover:bg-foreground/10 focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:pointer-events-none";
+    "h-6 rounded-full outline-none transition-colors hover:bg-foreground/10 focus-visible:ring-[3px] focus-visible:ring-ring/50 focus-visible:ring-inset disabled:pointer-events-none";
   return (
     <li>
       <Badge
@@ -195,6 +203,7 @@ interface EditorProps {
   entries: DictionaryEntry[];
   busy: boolean;
   failure: ActionError | null;
+  onOpenLogs?: () => void;
   onClose: () => void;
   onSave: (entries: DictionaryEntry[]) => void;
 }
@@ -298,6 +307,8 @@ function TextEditor({ entries, onSave, ...dialog }: EditorProps) {
           <code>#</code>으로 시작하는 줄은 건너뜁니다.
         </>
       }
+      // The text can be longer than the dialog, so the answer goes where it is always in sight.
+      notice={error ? <FieldError id="dictionary-text-error">{error}</FieldError> : null}
       submitLabel="적용"
       onSubmit={submit}
     >
@@ -316,7 +327,6 @@ function TextEditor({ entries, onSave, ...dialog }: EditorProps) {
             setError(null);
           }}
         />
-        <FieldError id="dictionary-text-error">{error}</FieldError>
       </Field>
     </EditorDialog>
   );

@@ -10,3 +10,6 @@ globalThis.ResizeObserver ??= class {
 };
 
 afterEach(cleanup);
+
+// jsdom has no layout, so it does not implement scrolling to an element.
+if ("Element" in globalThis) Element.prototype.scrollIntoView = () => {};
