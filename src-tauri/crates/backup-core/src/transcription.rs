@@ -23,6 +23,17 @@ pub const TRANSCRIPTION_SETTING: &str = "transcription";
 pub const SERVER_MODEL: &str = "cohere-transcribe-2";
 pub const SERVER_MODEL_LABEL: &str = "Cohere Transcribe 2";
 
+/// The model that comes with the app.
+pub const TINY_ASR_MODEL: &str = "tiny-asr";
+pub const TINY_ASR_MODEL_LABEL: &str = "TinyASR";
+/// The languages of the TinyASR files in the app.
+pub const TINY_ASR_LANGUAGES: [&str; 6] = ["en", "ja", "ko", "ru", "uk", "zh"];
+
+/// The server's model as a file for this Mac.
+pub const COHERE_MODEL: &str = "cohere-transcribe-2-q4";
+pub const COHERE_MODEL_LABEL: &str = "Cohere Transcribe 2";
+pub const COHERE_MODEL_BYTES: u64 = 1_404_711_296;
+
 /// The transcription server. Recordings go there while [`ModelChoice::Server`] is chosen.
 pub const SERVER_HOST: &str = "transcribe.chann.dev";
 

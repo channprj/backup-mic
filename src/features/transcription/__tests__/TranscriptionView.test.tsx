@@ -129,7 +129,7 @@ describe("TranscriptionView", () => {
     ).toBeChecked();
     expect(screen.getByText(/다운로드 필요$/)).toBeInTheDocument();
     expect(
-      screen.getByText("~/Documents/Backup Mic Transcripts"),
+      screen.getByText("~/Documents/Backup Mic/transcripts"),
     ).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Medium 다운로드" }));

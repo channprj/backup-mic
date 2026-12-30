@@ -142,6 +142,34 @@ export const sourceSnapshotSchema = z
   })
   .strict();
 
+export const storageSchema = z
+  .object({
+    status: z.enum([
+      "available",
+      "volume_missing",
+      "folder_missing",
+      "permission_denied",
+    ]),
+    volume_name: safeLabelSchema.nullable(),
+    free_bytes: z.number().int().nonnegative().nullable(),
+    cloud: z.enum(["icloud", "other"]).nullable(),
+    recording_count: z.number().int().nonnegative(),
+    recording_bytes: z.number().int().nonnegative(),
+  })
+  .strict();
+
+export const folderChangeSchema = z
+  .object({
+    destination_display: z.string().min(1).max(2048),
+    recording_count: z.number().int().positive(),
+    recording_bytes: z.number().int().nonnegative(),
+    missing_count: z.number().int().positive(),
+  })
+  .strict();
+
+/** `check_again` looks for the moved recordings once more; `new_only` leaves them behind. */
+export const folderChangeAnswerSchema = z.enum(["check_again", "new_only"]);
+
 export const appSnapshotSchema = z
   .object({
     revision: z.number().int().nonnegative(),
@@ -159,6 +187,8 @@ export const appSnapshotSchema = z
     retirement_mode: z.enum(["manual", "automatic"]),
     current_log_available: z.boolean(),
     destination_display: z.string().min(1).max(2048).nullable(),
+    storage: storageSchema.nullable(),
+    folder_change: folderChangeSchema.nullable(),
     settings: backupSettingsSchema,
     notification_status: z.enum(["unknown", "granted", "denied"]),
     setup_state: z.enum([
@@ -185,6 +215,9 @@ export const trashProposalSummarySchema = z
   .strict();
 
 export type AppSnapshot = z.infer<typeof appSnapshotSchema>;
+export type Storage = z.infer<typeof storageSchema>;
+export type FolderChange = z.infer<typeof folderChangeSchema>;
+export type FolderChangeAnswer = z.infer<typeof folderChangeAnswerSchema>;
 export type BackupRule = z.infer<typeof backupRuleSchema>;
 export type BackupRuleDraft = z.infer<typeof backupRuleDraftSchema>;
 export type RuleTestResult = z.infer<typeof ruleTestResultSchema>;

@@ -161,6 +161,8 @@ impl AppState {
                     },
                     current_log_available: destination_configured,
                     destination_display,
+                    storage: None,
+                    folder_change: None,
                     settings: BackupSettingsDto {
                         automatic_backup: preferences.automatic_backup,
                         m4a_conversion: preferences.m4a_conversion,

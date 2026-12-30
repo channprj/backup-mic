@@ -326,6 +326,7 @@ impl TranscriptionService {
             models_directory_is_default: settings.models_directory.is_none(),
             selected_model,
             server_model,
+            local_models: Vec::new(),
             models,
             download,
             formats: settings.formats,

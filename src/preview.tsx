@@ -110,6 +110,8 @@ function Preview() {
           ...snapshot,
           revision: snapshot.revision + 1,
           destination_display: "~/Documents/Backup Mic",
+          storage: complete.storage,
+          folder_change: null,
           setup_state:
             snapshot.setup_state === "needs_destination"
               ? "needs_settings_review"

@@ -25,6 +25,7 @@ pub struct TranscriptionSnapshotDto {
     pub models_directory_is_default: bool,
     pub selected_model: SelectedModelDto,
     pub server_model: ServerModelDto,
+    pub local_models: Vec<LocalModelDto>,
     pub models: Vec<WhisperModelDto>,
     pub download: Option<ModelDownloadDto>,
     pub formats: TranscriptFormats,
@@ -82,6 +83,8 @@ impl Default for TranscriptionJobDto {
 #[serde(rename_all = "snake_case")]
 pub enum ModelSourceDto {
     Server,
+    TinyAsr,
+    Cohere,
     Catalog,
     Custom,
 }
@@ -90,10 +93,10 @@ pub enum ModelSourceDto {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SelectedModelDto {
     pub source: ModelSourceDto,
-    /// The server's or the catalog's id; absent for a picked file.
+    /// Absent for a picked file.
     pub id: Option<String>,
     pub label: String,
-    /// Absent for the model on the server.
+    /// Absent for the model on the server and the one in the app.
     pub file_display: Option<String>,
     pub ready: bool,
 }
@@ -114,6 +117,10 @@ pub struct ServerModelDto {
     pub label: &'static str,
     pub host: &'static str,
     pub key: ServerKeyDto,
+    /// The Google account the key was issued to; none for a key the user entered.
+    pub account: Option<String>,
+    /// The browser is open for a sign-in that has not finished.
+    pub signing_in: bool,
 }
 
 impl ServerModelDto {
@@ -123,8 +130,21 @@ impl ServerModelDto {
             label: SERVER_MODEL_LABEL,
             host: SERVER_HOST,
             key,
+            account: None,
+            signing_in: false,
         }
     }
+}
+
+/// A model other than Whisper that runs on this Mac.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LocalModelDto {
+    pub id: &'static str,
+    pub label: &'static str,
+    /// How much there is to download; none for a model that comes with the app.
+    pub byte_count: Option<u64>,
+    pub languages: Vec<&'static str>,
+    pub installed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

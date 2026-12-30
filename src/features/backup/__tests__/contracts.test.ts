@@ -33,6 +33,8 @@ const baseSnapshot = {
   retirement_mode: "manual",
   current_log_available: false,
   destination_display: null,
+  storage: null,
+  folder_change: null,
   settings: {
     automatic_backup: true,
     m4a_conversion: true,

@@ -43,6 +43,8 @@
   "retirement_mode": "manual",
   "current_log_available": true,
   "destination_display": "~/Documents/Backup Mic",
+  "storage": { "status": "volume_missing", "volume_name": "Archive", "free_bytes": null, "cloud": null, "recording_count": 312, "recording_bytes": 48200000000 },
+  "folder_change": { "destination_display": "~/Recordings", "recording_count": 312, "recording_bytes": 48200000000, "missing_count": 312 },
   "settings": { "automatic_backup": true, "m4a_conversion": true, "automatic_trash": false, "autostart": true, "free_space_reserve_gib": 10, "rescan_interval_seconds": 15 },
   "notification_status": "granted",
   "setup_state": "ready",

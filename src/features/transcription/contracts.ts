@@ -113,6 +113,16 @@ const whisperModelSchema = z
   })
   .strict();
 
+const localModelSchema = z
+  .object({
+    id: z.string().min(1).max(64),
+    label: z.string().min(1).max(128),
+    byte_count: z.number().int().positive().nullable(),
+    languages: z.array(z.string().min(2).max(8)).min(1).max(128),
+    installed: z.boolean(),
+  })
+  .strict();
+
 const publicErrorSchema = z
   .object({
     code: z.string(),
@@ -143,7 +153,7 @@ export const transcriptionSnapshotSchema = z
     models_directory_is_default: z.boolean(),
     selected_model: z
       .object({
-        source: z.enum(["server", "catalog", "custom"]),
+        source: z.enum(["server", "tiny_asr", "cohere", "catalog", "custom"]),
         id: z.string().min(1).max(64).nullable(),
         label: z.string().max(128),
         file_display: z.string().min(1).max(2048).nullable(),
@@ -156,8 +166,11 @@ export const transcriptionSnapshotSchema = z
         label: z.string().min(1).max(128),
         host: z.string().min(1).max(253),
         key: z.enum(["missing", "saved", "rejected"]),
+        account: z.string().min(1).max(320).nullable(),
+        signing_in: z.boolean(),
       })
       .strict(),
+    local_models: z.array(localModelSchema).max(8),
     models: z.array(whisperModelSchema).max(64),
     download: z
       .object({
@@ -197,4 +210,5 @@ export type TranscriptionDictionary = z.infer<
   typeof transcriptionDictionarySchema
 >;
 export type TranscriptionSnapshot = z.infer<typeof transcriptionSnapshotSchema>;
+export type LocalModel = TranscriptionSnapshot["local_models"][number];
 export type WhisperModel = TranscriptionSnapshot["models"][number];

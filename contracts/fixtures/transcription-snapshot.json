@@ -2,7 +2,7 @@
   "revision": 42,
   "enabled": true,
   "include_existing_recordings": false,
-  "output_directory_display": "~/Documents/Backup Mic Transcripts",
+  "output_directory_display": "~/Documents/Backup Mic/transcripts",
   "output_directory_is_default": true,
   "models_directory_display": "~/Library/Application Support/com.channprj.BackupMic/whisper-models",
   "models_directory_is_default": true,
@@ -17,8 +17,26 @@
     "id": "cohere-transcribe-2",
     "label": "Cohere Transcribe 2",
     "host": "transcribe.chann.dev",
-    "key": "saved"
+    "key": "saved",
+    "account": "person@example.com",
+    "signing_in": false
   },
+  "local_models": [
+    {
+      "id": "tiny-asr",
+      "label": "TinyASR",
+      "byte_count": null,
+      "languages": ["en", "ja", "ko", "ru", "uk", "zh"],
+      "installed": true
+    },
+    {
+      "id": "cohere-transcribe-2-q4",
+      "label": "Cohere Transcribe 2",
+      "byte_count": 1404711296,
+      "languages": ["ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh"],
+      "installed": false
+    }
+  ],
   "models": [
     {
       "id": "tiny",

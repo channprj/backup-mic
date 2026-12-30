@@ -43,6 +43,8 @@
   "retirement_mode": "manual",
   "current_log_available": true,
   "destination_display": "~/Documents/Backup Mic",
+  "storage": { "status": "available", "volume_name": null, "free_bytes": 512000000000, "cloud": null, "recording_count": 312, "recording_bytes": 48200000000 },
+  "folder_change": null,
   "settings": { "automatic_backup": true, "m4a_conversion": true, "automatic_trash": false, "autostart": true, "free_space_reserve_gib": 10, "rescan_interval_seconds": 15 },
   "notification_status": "granted",
   "setup_state": "ready",

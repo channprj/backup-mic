@@ -169,6 +169,50 @@ impl Default for BackupSettingsDto {
     }
 }
 
+/// Whether the backup folder can be used right now, and why not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StorageStatusDto {
+    Available,
+    /// The disk the folder is on is not connected.
+    VolumeMissing,
+    FolderMissing,
+    PermissionDenied,
+}
+
+/// A service that uploads whatever is put in the folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloudDto {
+    Icloud,
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StorageDto {
+    pub status: StorageStatusDto,
+    /// The disk's name, for a folder that is not on the startup disk.
+    pub volume_name: Option<String>,
+    /// The space the free-space reserve is checked against, while the folder is available.
+    pub free_bytes: Option<u64>,
+    pub cloud: Option<CloudDto>,
+    /// The backed-up recordings in this folder, not counting those in earlier ones.
+    pub recording_count: u64,
+    pub recording_bytes: u64,
+}
+
+/// A folder the user picked that does not hold every backed-up recording, until they decide.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FolderChangeDto {
+    pub destination_display: String,
+    /// The recordings in the current folder, and how many of them the picked one does not have.
+    pub recording_count: u64,
+    pub recording_bytes: u64,
+    pub missing_count: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ArtifactFormatDto {
@@ -203,6 +247,9 @@ pub struct AppSnapshotDto {
     pub current_log_available: bool,
     #[serde(default)]
     pub destination_display: Option<String>,
+    /// None until a folder is chosen.
+    pub storage: Option<StorageDto>,
+    pub folder_change: Option<FolderChangeDto>,
     #[serde(default)]
     pub settings: BackupSettingsDto,
     pub notification_status: NotificationStatusDto,
@@ -314,6 +361,8 @@ mod tests {
             retirement_mode: RetirementModeDto::Manual,
             current_log_available: false,
             destination_display: None,
+            storage: None,
+            folder_change: None,
             settings: BackupSettingsDto::default(),
             notification_status: NotificationStatusDto::Unknown,
             setup_state: SetupStateDto::NeedsDestination,

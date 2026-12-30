@@ -83,11 +83,16 @@ fn transcription_fixture_is_exactly_what_rust_sends() {
     use backup_core::{
         dictionary::DictionaryEntry,
         error::{PublicError, PublicErrorCode},
-        transcription::{TranscriptFormats, TranslationSettings, WHISPER_MODELS, WhisperOptions},
+        transcription::{
+            COHERE_MODEL, COHERE_MODEL_BYTES, COHERE_MODEL_LABEL, SERVER_LANGUAGES,
+            TINY_ASR_LANGUAGES, TINY_ASR_MODEL, TINY_ASR_MODEL_LABEL, TranscriptFormats,
+            TranslationSettings, WHISPER_MODELS, WhisperOptions,
+        },
     };
     use backup_mic_lib::transcription::dto::{
-        ModelDownloadDto, ModelSourceDto, SelectedModelDto, ServerKeyDto, ServerModelDto,
-        TranscriptionJobDto, TranscriptionPhaseDto, TranscriptionSnapshotDto, WhisperModelDto,
+        LocalModelDto, ModelDownloadDto, ModelSourceDto, SelectedModelDto, ServerKeyDto,
+        ServerModelDto, TranscriptionJobDto, TranscriptionPhaseDto, TranscriptionSnapshotDto,
+        WhisperModelDto,
     };
 
     let models_directory = "~/Library/Application Support/com.channprj.BackupMic/whisper-models";
@@ -95,7 +100,7 @@ fn transcription_fixture_is_exactly_what_rust_sends() {
         revision: 42,
         enabled: true,
         include_existing_recordings: false,
-        output_directory_display: "~/Documents/Backup Mic Transcripts".to_owned(),
+        output_directory_display: "~/Documents/Backup Mic/transcripts".to_owned(),
         output_directory_is_default: true,
         models_directory_display: models_directory.to_owned(),
         models_directory_is_default: true,
@@ -106,7 +111,26 @@ fn transcription_fixture_is_exactly_what_rust_sends() {
             file_display: Some(format!("{models_directory}/ggml-medium.bin")),
             ready: true,
         },
-        server_model: ServerModelDto::new(ServerKeyDto::Saved),
+        server_model: ServerModelDto {
+            account: Some("person@example.com".to_owned()),
+            ..ServerModelDto::new(ServerKeyDto::Saved)
+        },
+        local_models: vec![
+            LocalModelDto {
+                id: TINY_ASR_MODEL,
+                label: TINY_ASR_MODEL_LABEL,
+                byte_count: None,
+                languages: TINY_ASR_LANGUAGES.to_vec(),
+                installed: true,
+            },
+            LocalModelDto {
+                id: COHERE_MODEL,
+                label: COHERE_MODEL_LABEL,
+                byte_count: Some(COHERE_MODEL_BYTES),
+                languages: SERVER_LANGUAGES.to_vec(),
+                installed: false,
+            },
+        ],
         models: WHISPER_MODELS
             .iter()
             .map(|model| WhisperModelDto {
