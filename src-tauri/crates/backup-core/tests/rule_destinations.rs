@@ -1,5 +1,6 @@
 use std::{
     fs,
+    os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
 };
 
@@ -653,7 +654,7 @@ fn a_new_file_avoids_a_name_that_a_recording_in_another_folder_has() {
 }
 
 #[test]
-fn a_file_is_missing_only_from_a_folder_that_can_be_read() {
+fn a_file_is_missing_only_from_a_folder_that_can_be_read_or_is_gone_from_its_disk() {
     let fixture = tempdir().unwrap();
     let current = fixture.path().join("current");
     let earlier = fixture.path().join("earlier");
@@ -666,9 +667,20 @@ fn a_file_is_missing_only_from_a_folder_that_can_be_read() {
     );
     assert_eq!(
         find_archived_copy(&current, Some(&earlier), relative).unwrap(),
+        ArchivedCopy::Missing
+    );
+    let unplugged = Path::new("/Volumes/Backup Mic test disk that does not exist/earlier");
+    assert_eq!(
+        find_archived_copy(&current, Some(unplugged), relative).unwrap(),
         ArchivedCopy::Away
     );
     fs::create_dir(&earlier).unwrap();
+    fs::set_permissions(&earlier, fs::Permissions::from_mode(0o000)).unwrap();
+    assert_eq!(
+        find_archived_copy(&current, Some(&earlier), relative).unwrap(),
+        ArchivedCopy::Away
+    );
+    fs::set_permissions(&earlier, fs::Permissions::from_mode(0o700)).unwrap();
     assert_eq!(
         find_archived_copy(&current, Some(&earlier), relative).unwrap(),
         ArchivedCopy::Missing

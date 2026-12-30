@@ -134,6 +134,15 @@ impl CopyBarrier {
         Ok(())
     }
 
+    /// Expects an item no longer, because the earlier backup folder its copy is in left. It never
+    /// counts as verified.
+    pub fn record_away(&mut self, key: &BatchItemKey) -> Result<(), CoreError> {
+        if self.verified.contains(key) || self.failed.contains(key) || !self.expected.remove(key) {
+            return Err(CoreError::InvalidRequest);
+        }
+        Ok(())
+    }
+
     pub fn conversion_allowed(&self) -> bool {
         self.failed.is_empty() && self.verified == self.expected
     }

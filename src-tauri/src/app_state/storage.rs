@@ -1,24 +1,24 @@
 //! Whether the backup folder can be used, and following it when it moves.
 
-use std::os::unix::ffi::OsStrExt as _;
-use std::os::unix::fs::MetadataExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
-use std::{ffi::CString, fs, io};
+use std::{fs, io};
 
 use backup_core::backup::available_space;
-use backup_core::error::CoreError;
+use backup_core::destination::{disk_is_away, disk_name_in_path};
+use backup_core::error::{CoreError, PublicError};
 use backup_core::events::ActivitySeverity;
-use backup_core::initial_setup::DESTINATION_IDENTITY_SETTING;
+use backup_core::initial_setup::{DESTINATION_IDENTITY_SETTING, DESTINATION_SETTING};
 use backup_core::ledger::DestinationRecord;
-use backup_core::state::BackupPhase;
+use backup_core::state::{BackupPhase, DeletionPhase};
 use tauri::AppHandle;
 
 use crate::clock;
 use crate::commands::destination_path_is_allowed;
 use crate::dto::{CloudDto, StorageDto, StorageStatusDto, safe_label};
 use crate::platform::macos::folder::{
-    FolderIdentity, external_volume_name, is_icloud_item, volume_is_mounted, volume_uuid,
+    FolderIdentity, check_write_access, external_volume_name, is_icloud_item, is_on_startup_disk,
+    volume_is_mounted, volume_uuid,
 };
 
 use crate::transcription::backup_folder_changed;
@@ -119,13 +119,14 @@ impl AppState {
     }
 
     pub(super) fn look_at_storage(&self) -> StorageLook {
-        let (mut destination, mut identity, previous) = {
+        let (mut destination, generation, mut identity, previous) = {
             let runtime = self.runtime.lock();
             if !runtime.destination_configured {
                 return StorageLook::default();
             }
             (
                 runtime.destination.clone(),
+                runtime.destination_generation,
                 runtime.destination_identity.clone(),
                 runtime.snapshot.storage.clone(),
             )
@@ -139,15 +140,15 @@ impl AppState {
             .as_ref()
             .and_then(|identity| self.moved_folder(identity, &destination))
         {
-            match self.follow_folder(&moved) {
-                Ok(()) => {
+            match self.follow_folder(&destination, generation, &moved) {
+                Ok(true) => {
                     destination = moved;
                     identity = self.runtime.lock().destination_identity.clone();
                     result = check_folder(&destination, identity.as_ref());
                     followed = true;
                 }
                 // The run that holds the folder fails on its own, and the next look follows.
-                Err(CoreError::Busy) => {}
+                Ok(false) | Err(CoreError::Busy) => {}
                 Err(error) => {
                     self.report_failure("follow_destination", "persistence", &error, None, None);
                 }
@@ -179,7 +180,7 @@ impl AppState {
             status: status_of(&result),
             volume_name: identity
                 .and_then(|identity| identity.volume_name)
-                .or_else(|| volume_name_in_path(&destination))
+                .or_else(|| disk_name_in_path(&destination))
                 .map(|name| safe_label(&name)),
             free_bytes: result
                 .is_ok()
@@ -196,7 +197,13 @@ impl AppState {
                 followed,
             };
         }
-        runtime.storage_recovered |= result.is_ok() && previous.is_some() && !was_usable;
+        // A look that ran at the same time may have found the folder already.
+        runtime.storage_recovered |= result.is_ok()
+            && runtime
+                .snapshot
+                .storage
+                .as_ref()
+                .is_some_and(|storage| storage.status != StorageStatusDto::Available);
         let changed = followed
             || previous
                 .as_ref()
@@ -204,23 +211,32 @@ impl AppState {
         if changed {
             runtime.snapshot.storage = Some(storage);
         }
-        if result.is_ok()
-            && runtime
-                .snapshot
-                .error
-                .as_ref()
-                .is_some_and(|error| UNUSABLE_CODES.contains(&error.message_code.as_str()))
-        {
-            runtime.snapshot.error = None;
-            runtime.snapshot.phase = BackupPhase::Idle;
-            runtime.snapshot.message_code = "idle".to_owned();
-            runtime.storage_recovered = true;
-            return StorageLook {
-                changed: true,
-                followed,
-            };
+        let mut cleared = false;
+        if result.is_ok() {
+            if is_unusable(&runtime.snapshot.error) {
+                runtime.snapshot.error = None;
+                runtime.snapshot.phase = BackupPhase::Idle;
+                runtime.snapshot.message_code = "idle".to_owned();
+                runtime.storage_recovered = true;
+                cleared = true;
+            }
+            for source in &mut runtime.snapshot.sources {
+                if is_unusable(&source.error) {
+                    source.error = None;
+                    if source.phase == BackupPhase::Error {
+                        source.phase = BackupPhase::Idle;
+                    }
+                    if source.retirement_outcome == DeletionPhase::Refused {
+                        source.retirement_outcome = DeletionPhase::Inactive;
+                    }
+                    cleared = true;
+                }
+            }
         }
-        StorageLook { changed, followed }
+        StorageLook {
+            changed: changed || cleared,
+            followed,
+        }
     }
 
     /// Where the bookmark finds the folder, when the app may go on using it there.
@@ -234,9 +250,18 @@ impl AppState {
         .then_some(moved)
     }
 
-    /// The files moved with their folder, so the ledger's rows stay as they are.
-    fn follow_folder(&self, moved: &Path) -> Result<(), CoreError> {
+    /// The files moved with their folder, so the ledger's rows stay as they are. Returns false, and
+    /// changes nothing, when the user has chosen a folder since `destination` was looked at.
+    fn follow_folder(
+        &self,
+        destination: &Path,
+        generation: u64,
+        moved: &Path,
+    ) -> Result<bool, CoreError> {
         let _guard = self.hold_operation()?;
+        if !self.destination_snapshot_is_current(destination, generation) {
+            return Ok(false);
+        }
         let identity = FolderIdentity::of(moved);
         self.ledger.lock().persist_destination(DestinationRecord {
             path_json: &encode_path(moved)?,
@@ -245,17 +270,18 @@ impl AppState {
             updated_at: &clock::now_string(),
         })?;
         self.adopt_destination(moved.to_path_buf(), identity);
-        Ok(())
+        Ok(true)
     }
 
     /// Remembers the folder at `destination` when nothing is stored for it yet, its disk has another
-    /// name, or the bookmark is stale or finds another folder.
+    /// name or UUID, or the bookmark is stale or finds another folder.
     fn renew_identity(&self, destination: &Path, stored: Option<FolderIdentity>) -> FolderIdentity {
         let canonical = fs::canonicalize(destination).ok();
         if let Some(stored) = stored.as_ref()
             && let Some((located, false)) = stored.locate()
             && Some(&located) == canonical.as_ref()
             && stored.volume_name == external_volume_name(destination)
+            && stored.volume_uuid == volume_uuid(destination)
         {
             return stored.clone();
         }
@@ -263,12 +289,7 @@ impl AppState {
         if stored.as_ref() != Some(&identity)
             && let Some(encoded) = encode_identity(&identity)
         {
-            let saved = self.ledger.lock().set_setting(
-                DESTINATION_IDENTITY_SETTING,
-                &encoded,
-                &clock::now_string(),
-            );
-            match saved {
+            match self.store_identity(destination, &encoded) {
                 Ok(()) => {
                     let mut runtime = self.runtime.lock();
                     if runtime.destination == destination {
@@ -282,6 +303,20 @@ impl AppState {
         }
         identity
     }
+
+    /// Leaves the identity alone when the ledger already has another folder, which the user chose
+    /// since `destination` was looked at.
+    fn store_identity(&self, destination: &Path, identity: &str) -> Result<(), CoreError> {
+        let destination = encode_path(destination)?;
+        let mut ledger = self.ledger.lock();
+        if ledger
+            .setting(DESTINATION_SETTING)?
+            .is_some_and(|stored| stored != destination)
+        {
+            return Ok(());
+        }
+        ledger.set_setting(DESTINATION_IDENTITY_SETTING, identity, &clock::now_string())
+    }
 }
 
 const UNUSABLE_CODES: [&str; 3] = [
@@ -289,6 +324,12 @@ const UNUSABLE_CODES: [&str; 3] = [
     "destination_folder_missing",
     "destination_permission_denied",
 ];
+
+fn is_unusable(error: &Option<PublicError>) -> bool {
+    error
+        .as_ref()
+        .is_some_and(|error| UNUSABLE_CODES.contains(&error.message_code.as_str()))
+}
 
 pub(super) fn encode_path(path: &Path) -> Result<String, CoreError> {
     serde_json::to_string(&path.to_string_lossy()).map_err(|_| CoreError::InvalidRequest)
@@ -304,16 +345,25 @@ pub(super) fn check_folder(
     identity: Option<&FolderIdentity>,
 ) -> Result<(), CoreError> {
     let uuid = identity.and_then(|identity| identity.volume_uuid.as_deref());
+    // There is always a startup disk, and only one. On a new Mac or after a restore it has another
+    // UUID, and no other disk will ever be connected for the folder.
+    let was_on_startup_disk = identity.is_some_and(|identity| identity.volume_name.is_none());
     let refused = |error: &io::Error| error.kind() == io::ErrorKind::PermissionDenied;
     match fs::metadata(folder) {
         // Another disk with the same name is mounted where the backup disk was.
-        Ok(_) if uuid.is_some() && volume_uuid(folder).as_deref() != uuid => {
+        Ok(_)
+            if uuid.is_some()
+                && volume_uuid(folder).as_deref() != uuid
+                && !(was_on_startup_disk && is_on_startup_disk(folder)) =>
+        {
             return Err(CoreError::DestinationVolumeMissing);
         }
         Ok(metadata) if metadata.is_dir() => {
             // macOS still answers for the metadata of a protected folder whose contents it refuses.
             match fs::read_dir(folder).and_then(|_| check_write_access(folder)) {
                 Ok(()) => return Ok(()),
+                // The folder can be read, and a copy to it says what is wrong.
+                Err(error) if error.raw_os_error() == Some(libc::EROFS) => return Ok(()),
                 Err(error) if refused(&error) => {
                     return Err(CoreError::DestinationPermissionDenied);
                 }
@@ -323,42 +373,14 @@ pub(super) fn check_folder(
         Err(error) if refused(&error) => return Err(CoreError::DestinationPermissionDenied),
         Ok(_) | Err(_) => {}
     }
-    Err(if volume_is_away(folder, uuid) {
+    let is_away = uuid
+        .filter(|_| !was_on_startup_disk)
+        .map_or_else(|| disk_is_away(folder), |uuid| !volume_is_mounted(uuid));
+    Err(if is_away {
         CoreError::DestinationVolumeMissing
     } else {
         CoreError::DestinationFolderMissing
     })
-}
-
-/// A read-only disk passes: its folder can be read, and a copy to it says what is wrong.
-fn check_write_access(folder: &Path) -> io::Result<()> {
-    let path = CString::new(folder.as_os_str().as_bytes())?;
-    // SAFETY: `path` is a NUL-terminated string that outlives the call.
-    if unsafe { libc::access(path.as_ptr(), libc::W_OK | libc::X_OK) } == 0 {
-        return Ok(());
-    }
-    let error = io::Error::last_os_error();
-    if error.raw_os_error() == Some(libc::EROFS) {
-        return Ok(());
-    }
-    Err(error)
-}
-
-fn volume_is_away(folder: &Path, uuid: Option<&str>) -> bool {
-    if let Some(uuid) = uuid {
-        return !volume_is_mounted(uuid);
-    }
-    let Some(name) = volume_name_in_path(folder) else {
-        return false;
-    };
-    let device = |path: &Path| fs::metadata(path).ok().map(|metadata| metadata.dev());
-    let volumes = Path::new("/Volumes");
-    device(&volumes.join(name)).is_none_or(|mounted| Some(mounted) == device(volumes))
-}
-
-fn volume_name_in_path(folder: &Path) -> Option<String> {
-    let name = folder.strip_prefix("/Volumes").ok()?.components().next()?;
-    Some(name.as_os_str().to_string_lossy().into_owned())
 }
 
 fn is_in_trash(folder: &Path) -> bool {
@@ -414,12 +436,12 @@ mod tests {
 
     use backup_core::audit_log::{AuditDurability, AuditEvent, AuditLevel, AuditValue};
     use backup_core::device::VolumeDescriptor;
-    use backup_core::initial_setup::DESTINATION_SETTING;
     use backup_core::ledger::Ledger;
     use backup_core::source::{MountedSourceAuthority, SourceId, SourceRecord};
     use tempfile::{TempDir, tempdir};
     use time::macros::datetime;
 
+    use crate::dto::SourceSnapshotDto;
     use crate::platform::device_registry::MountedVolume;
     use crate::rule_runtime::MatchedSource;
 
@@ -552,6 +574,44 @@ mod tests {
     }
 
     #[test]
+    fn a_returned_folder_clears_the_error_of_every_recorder_it_caused() {
+        let fixture = Fixture::new();
+        fixture.state.look_at_storage();
+        fs::remove_dir(fixture.folder("backup")).unwrap();
+        fixture.state.look_at_storage();
+        let failed = |error: &CoreError| {
+            let mut source = SourceSnapshotDto::idle(
+                SourceId::new().as_str().to_owned(),
+                "Zoom".to_owned(),
+                "ZOOM".to_owned(),
+                None,
+            );
+            source.phase = BackupPhase::Error;
+            source.retirement_outcome = DeletionPhase::Refused;
+            source.error = Some(error.public(None));
+            source
+        };
+        let other_failure = failed(&CoreError::HashMismatch);
+        {
+            let mut runtime = fixture.state.runtime.lock();
+            runtime.snapshot.sources = vec![
+                failed(&CoreError::DestinationFolderMissing),
+                other_failure.clone(),
+            ];
+        }
+
+        fs::create_dir(fixture.folder("backup")).unwrap();
+        assert!(fixture.state.look_at_storage().changed);
+
+        let [waited, other] = &fixture.state.snapshot().sources[..] else {
+            panic!("both recorders are still listed");
+        };
+        assert_eq!((waited.phase, &waited.error), (BackupPhase::Idle, &None));
+        assert_eq!(waited.retirement_outcome, DeletionPhase::Inactive);
+        assert_eq!(*other, other_failure);
+    }
+
+    #[test]
     fn another_disk_at_the_same_path_is_a_missing_disk_and_is_never_written_to() {
         let fixture = Fixture::new();
         fixture.choose_on_another_disk();
@@ -581,6 +641,48 @@ mod tests {
         assert_eq!(fs::read_dir(fixture.folder("backup")).unwrap().count(), 0);
         // The disk that is there must not take over the identity.
         assert_eq!(fixture.setting(DESTINATION_IDENTITY_SETTING), None);
+    }
+
+    /// A new Mac or a restored startup disk has the app's data and the folder at the same paths,
+    /// but another UUID.
+    #[test]
+    fn a_folder_on_the_startup_disk_survives_a_move_to_another_mac() {
+        let fixture = Fixture::new();
+        fixture.state.look_at_storage();
+        let here = fixture.state.runtime.lock().destination_identity.clone();
+        let from_another_mac = FolderIdentity {
+            volume_uuid: Some("00000000-0000-4000-8000-000000000000".to_owned()),
+            ..here.clone().unwrap()
+        };
+        fixture
+            .state
+            .ledger
+            .lock()
+            .set_setting(
+                DESTINATION_IDENTITY_SETTING,
+                &encode_identity(&from_another_mac).unwrap(),
+                &clock::now_string(),
+            )
+            .unwrap();
+
+        let restarted = Fixture::start(&fixture.root, fixture.folder("backup"));
+        assert!(restarted.check_destination().is_ok());
+        restarted.look_at_storage();
+
+        assert_eq!(
+            restarted.snapshot().storage.unwrap().status,
+            StorageStatusDto::Available
+        );
+        assert_eq!(
+            fixture.setting(DESTINATION_IDENTITY_SETTING),
+            encode_identity(&here.unwrap())
+        );
+
+        // Without the folder there is still no disk to wait for.
+        assert!(matches!(
+            check_folder(&fixture.folder("not moved over"), Some(&from_another_mac)),
+            Err(CoreError::DestinationFolderMissing)
+        ));
     }
 
     #[test]
@@ -655,6 +757,47 @@ mod tests {
         assert!(fixture.state.look_at_storage().followed);
         assert_eq!(fixture.state.destination(), fixture.folder("renamed"));
         assert!(fixture.state.take_storage_recovery());
+    }
+
+    #[test]
+    fn a_look_never_undoes_the_folder_chosen_while_it_ran() {
+        let fixture = Fixture::new();
+        fixture.state.look_at_storage();
+        let started_from = fixture.state.backup_destination_snapshot();
+        fs::rename(fixture.folder("backup"), fixture.folder("moved")).unwrap();
+        let picked = fixture.folder("picked");
+        fs::create_dir(&picked).unwrap();
+        assert!(fixture.state.pick_destination(picked.clone()).unwrap());
+        let stored = || {
+            (
+                fixture.setting(DESTINATION_SETTING),
+                fixture.setting(DESTINATION_IDENTITY_SETTING),
+            )
+        };
+        let chosen = stored();
+
+        let (from, generation) = &started_from;
+        assert!(
+            !fixture
+                .state
+                .follow_folder(from, *generation, &fixture.folder("moved"))
+                .unwrap()
+        );
+        fixture.state.renew_identity(from, None);
+
+        assert_eq!(fixture.state.destination(), picked);
+        assert_eq!(stored(), chosen);
+
+        // The user may also have made the folder again where it was.
+        let started_from = fixture.state.backup_destination_snapshot();
+        fixture.state.pick_destination(picked.clone()).unwrap();
+        assert!(
+            !fixture
+                .state
+                .follow_folder(&picked, started_from.1, &fixture.folder("moved"))
+                .unwrap()
+        );
+        assert_eq!(fixture.state.destination(), picked);
     }
 
     #[test]

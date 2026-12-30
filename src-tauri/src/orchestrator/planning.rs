@@ -21,6 +21,7 @@ use backup_core::source::{MountedSourceAuthority, SourceId};
 use backup_core::state::Progress;
 
 use crate::app_state::AppState;
+use crate::platform::macos::folder::check_write_access;
 use crate::rule_runtime::MatchedSource;
 
 pub(super) struct PreparedRuleRecording {
@@ -307,9 +308,9 @@ fn plan_backup(
     Ok(Some(planned))
 }
 
-/// Where a WAV that waits for conversion is. One in an earlier folder without room for the M4A
-/// beside it is left alone, as if that folder were away: a full disk is a reason to have changed
-/// folders, and must not fail every later backup.
+/// Where a WAV that waits for conversion is. One in an earlier folder that has no room for the M4A
+/// beside it or cannot be written is left alone, as if that folder were away: a full or locked disk
+/// is a reason to have changed folders, and must not fail every later backup.
 pub(super) fn find_convertible_wav(
     destination: &std::path::Path,
     recording: &VerifiedRecording,
@@ -323,7 +324,12 @@ pub(super) fn find_convertible_wav(
     Ok(match &copy {
         ArchivedCopy::Present(root)
             if recording.archive_root.is_some()
-                && ensure_capacity(root, recording.artifact.byte_count, reserve_bytes).is_err() =>
+                && (ensure_capacity(root, recording.artifact.byte_count, reserve_bytes)
+                    .is_err()
+                    || root
+                        .join(&recording.artifact.relative_path)
+                        .parent()
+                        .is_none_or(|directory| check_write_access(directory).is_err())) =>
         {
             ArchivedCopy::Away
         }
