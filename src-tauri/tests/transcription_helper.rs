@@ -418,7 +418,7 @@ fn speak(directory: &Path, voice: &str, sentence: &str) -> PathBuf {
 }
 
 /// `BACKUP_MIC_TINY_ASR=/path/to/tinyasr cargo test -p backup-mic --test transcription_helper --
-/// --ignored --nocapture detects_the_language`, with the folder the app bundles.
+/// --ignored --nocapture language`, with the folder the app bundles.
 #[test]
 #[ignore = "needs BACKUP_MIC_TINY_ASR and macOS voices"]
 fn the_bundled_model_detects_the_language_of_synthesized_speech() {
@@ -481,48 +481,60 @@ fn the_bundled_model_detects_the_language_of_synthesized_speech() {
 /// Run like the test above.
 #[test]
 #[ignore = "needs BACKUP_MIC_TINY_ASR and macOS voices"]
-fn a_greeting_in_another_language_does_not_choose_the_language() {
+fn speech_is_kept_when_the_recording_starts_in_another_language() {
     let fixture = Fixture::new();
     let folder = fixture.directory.path();
-    let samples = |voice, sentence| {
+    let model = LocalModel::TinyAsr(path_from("BACKUP_MIC_TINY_ASR"));
+    let mut engine = HelperEngine::new(fixture.executable.clone());
+    let speech = |voice, sentence| {
         let wav = fs::read(speak(folder, voice, sentence)).unwrap();
         let data = wav.windows(4).position(|name| name == b"data").unwrap();
         wav[data + 8..].to_vec()
     };
-    let minute = 60 * 48_000 * 2;
-    let mut recording = samples(
+    let english = speech(
         "Samantha",
         "Hello everyone, and thank you for coming today. We are going to talk about the recorder, \
          and about how it is backed up. After that there will be time for questions, so please \
-         write them down while you listen. Now let us begin with the first topic of the day.",
+         write them down while you listen.",
     );
-    recording.resize(minute, 0);
-    let rest = samples(
+    let korean = speech(
         "Yuna",
         "오늘 회의에서 새로운 녹음기 백업 방법을 이야기했습니다.",
     );
-    while recording.len() < 4 * minute {
-        recording.extend_from_slice(&rest);
+    for (english_seconds, korean_seconds, language) in
+        [(20, 60, Some("ko")), (60, 180, None), (180, 40, None)]
+    {
+        let mut recording = Vec::new();
+        for (speech, seconds) in [(&english, english_seconds), (&korean, korean_seconds)] {
+            let end = recording.len() + seconds * 48_000 * 2;
+            while recording.len() < end {
+                recording.extend_from_slice(speech);
+            }
+            recording.truncate(end);
+        }
+        let wav = folder.join("two languages.wav");
+        write_wav(&wav, 48_000, &recording);
+        let (transcript, _) = engine
+            .transcribe(
+                &wav,
+                Some(&model),
+                &WhisperOptions {
+                    language: "auto".to_owned(),
+                    ..WhisperOptions::default()
+                },
+                &DictionaryContext::default(),
+                &AtomicBool::new(false),
+                Box::new(|_| {}),
+            )
+            .unwrap();
+        let sentences = text(&transcript).matches("오늘").count();
+        println!(
+            "{english_seconds} + {korean_seconds}: {:?}, {sentences} sentences",
+            transcript.language
+        );
+        assert_eq!(transcript.language.as_deref(), language);
+        assert!(sentences > korean_seconds / 6, "{}", text(&transcript));
     }
-    let wav = folder.join("greeting.wav");
-    write_wav(&wav, 48_000, &recording);
-
-    let (transcript, _) = HelperEngine::new(fixture.executable.clone())
-        .transcribe(
-            &wav,
-            Some(&LocalModel::TinyAsr(path_from("BACKUP_MIC_TINY_ASR"))),
-            &WhisperOptions {
-                language: "auto".to_owned(),
-                ..WhisperOptions::default()
-            },
-            &DictionaryContext::default(),
-            &AtomicBool::new(false),
-            Box::new(|_| {}),
-        )
-        .unwrap();
-    println!("{}", text(&transcript));
-    assert_eq!(transcript.language.as_deref(), Some("ko"));
-    assert!(text(&transcript).contains("오늘"));
 }
 
 fn text(transcript: &Transcript) -> String {

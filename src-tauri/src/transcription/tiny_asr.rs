@@ -32,8 +32,9 @@ const READ_SAMPLES: usize = 10 * SAMPLE_RATE;
 /// The language is told in at most this many places of a recording, so a greeting in another
 /// language does not choose it for the hour that follows.
 const PLACES: usize = 8;
-/// How much is searched for speech at a time in one of them, and how much speech settles it.
-const LISTEN_SAMPLES: usize = 60 * SAMPLE_RATE;
+/// How much is searched for speech at a time in one of them, and how much speech settles it. The
+/// detector listens to no more than 30 seconds of speech.
+const LISTEN_SAMPLES: usize = 15 * SAMPLE_RATE;
 const ENOUGH_SPEECH: usize = 10 * SAMPLE_RATE;
 /// With less speech than this a stretch is taken to be in the recording's own language.
 const ANOTHER_LANGUAGE: usize = 3 * SAMPLE_RATE;
@@ -102,6 +103,7 @@ impl TinyAsrEngine {
         let first =
             self.listener(folder, &language, &terms)?
                 .listen(wav, whole, DEFAULT_BEAM, progress)?;
+        let mut is_mixed = false;
         let segments = listen_again(wav, first, |wav, stretch| {
             let spoken = match &detector {
                 None => language.clone(),
@@ -111,11 +113,18 @@ impl TinyAsrEngine {
                     Some(_) => language.clone(),
                 },
             };
-            self.listener(folder, &spoken, &terms)?
-                .listen(wav, stretch, SECOND_BEAM, |_| {})
+            let lines = self.listener(folder, &spoken, &terms)?.listen(
+                wav,
+                stretch,
+                SECOND_BEAM,
+                |_| {},
+            )?;
+            is_mixed |= spoken != language && !lines.is_empty();
+            Ok(lines)
         })?;
         Ok(Transcript {
-            language: (!segments.is_empty()).then_some(language),
+            // A transcript in several languages must not pass for one that needs no translation.
+            language: (!segments.is_empty() && !is_mixed).then_some(language),
             segments,
         })
     }
