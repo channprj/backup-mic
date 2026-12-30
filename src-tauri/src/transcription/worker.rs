@@ -24,7 +24,8 @@ use tauri::AppHandle;
 use super::{
     TranscriptionService,
     dto::TranscriptionPhaseDto,
-    engine::{AppleDecoder, EngineError, PcmDecoder, TranscriptionEngine, WhisperEngine},
+    engine::{EngineError, TranscriptionEngine},
+    helper::HelperEngine,
     public_error,
     queue::{
         Candidate, Finished, Job, SourceLabels, TranslationJob, pending_candidates, transcribe_one,
@@ -43,14 +44,12 @@ impl TranscriptionService {
     /// Starts the queue thread. It runs until [`Self::shutdown`].
     pub fn start_worker(&self, app: AppHandle) -> std::io::Result<()> {
         let service = self.clone();
+        let mut engine = HelperEngine::new(std::env::current_exe()?);
         std::thread::Builder::new()
             .name("transcription-queue".to_owned())
             .spawn(move || {
-                // whisper.cpp logs every model load to stderr; route it nowhere.
-                whisper_rs::install_logging_hooks();
-                let mut engine = WhisperEngine::default();
                 while service.wait_for_wake() {
-                    service.run_pass(&app, &AppleDecoder, &mut engine);
+                    service.run_pass(&app, &mut engine);
                     engine.unload();
                 }
             })?;
@@ -118,12 +117,7 @@ impl TranscriptionService {
         self.wake();
     }
 
-    fn run_pass(
-        &self,
-        app: &AppHandle,
-        decoder: &dyn PcmDecoder,
-        engine: &mut dyn TranscriptionEngine,
-    ) {
+    fn run_pass(&self, app: &AppHandle, engine: &mut dyn TranscriptionEngine) {
         loop {
             if self.inner.shutting_down.load(Ordering::SeqCst) {
                 return;
@@ -135,6 +129,7 @@ impl TranscriptionService {
             }
             if self.inner.state.operation_is_active() {
                 self.set_phase(app, TranscriptionPhaseDto::WaitingForBackup, 0);
+                engine.unload();
                 if !self.wait_for_backup() {
                     return;
                 }
@@ -168,15 +163,8 @@ impl TranscriptionService {
                 self.fail_pass(app, "transcription_output_failed");
                 return;
             }
-            let stop = self.transcribe_next(
-                app,
-                &settings,
-                &candidate,
-                queued,
-                &output_root,
-                decoder,
-                engine,
-            );
+            let stop =
+                self.transcribe_next(app, &settings, &candidate, queued, &output_root, engine);
             if stop {
                 return;
             }
@@ -221,7 +209,6 @@ impl TranscriptionService {
     }
 
     /// Transcribes one recording and records the outcome. Returns whether the pass must stop.
-    #[allow(clippy::too_many_arguments)]
     fn transcribe_next(
         &self,
         app: &AppHandle,
@@ -229,7 +216,6 @@ impl TranscriptionService {
         candidate: &Candidate,
         queued: u64,
         output_root: &std::path::Path,
-        decoder: &dyn PcmDecoder,
         engine: &mut dyn TranscriptionEngine,
     ) -> bool {
         let cancel = Arc::new(AtomicBool::new(false));
@@ -280,7 +266,6 @@ impl TranscriptionService {
                 }),
                 cancel,
             },
-            decoder,
             engine,
             progress,
         );

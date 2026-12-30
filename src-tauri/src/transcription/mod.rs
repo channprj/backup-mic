@@ -6,7 +6,8 @@
 
 pub mod commands;
 pub mod dto;
-mod engine;
+pub mod engine;
+pub mod helper;
 pub mod models;
 mod output;
 mod queue;
