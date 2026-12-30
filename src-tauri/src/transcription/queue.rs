@@ -237,7 +237,7 @@ pub fn transcribe_one(
         .translation
         .filter(|_| !candidate.missing_translations.is_empty())
     {
-        let translated = translate_transcript(&transcript, translation, job)?;
+        let translated = translate_transcript(&transcript, translation, job, engine)?;
         files_translated = write_transcript(
             job.output_root,
             &candidate.relative_path,
@@ -265,6 +265,7 @@ fn translate_transcript(
     transcript: &Transcript,
     translation: TranslationJob<'_>,
     job: &Job<'_>,
+    engine: &mut dyn TranscriptionEngine,
 ) -> Result<Transcript, EngineError> {
     let texts = transcript
         .segments
@@ -276,6 +277,8 @@ fn translate_transcript(
     {
         texts
     } else {
+        // Ollama loads a model of its own, and both at once are more than either step needs.
+        engine.unload();
         translation
             .translator
             .translate(
