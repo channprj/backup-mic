@@ -1,27 +1,59 @@
 import { useState, type ReactNode } from "react";
-import { DownloadIcon, FileUpIcon, SquareIcon } from "lucide-react";
+import { CloudUploadIcon, DownloadIcon, FileUpIcon, LaptopIcon, SquareIcon } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Field, FieldContent, FieldDescription, FieldLabel } from "@/components/ui/field";
 import { Progress } from "@/components/ui/progress";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { Spinner } from "@/components/ui/spinner";
-import { formatBytes } from "../backup/format";
+import { errorCopy, formatBytes } from "../backup/format";
 import { FoldedRows, SettingField, SettingsSection } from "../backup/SettingsControls";
-import type { TranscriptionSnapshot, WhisperModel } from "./contracts";
+import type { LocalModel, TranscriptionSnapshot, WhisperModel } from "./contracts";
 import { FolderSetting } from "./FolderSetting";
-import { lightModelId, suggestedModelId } from "./options";
-import { ServerKeyRow } from "./ServerKeyRow";
+import { cohereModelId, isWhisper, lightModelId, serverLanguages, suggestedModelId } from "./options";
+import { ServerConnection } from "./ServerConnection";
 import type { useTranscriptionPersistence } from "./useTranscriptionPersistence";
 
 /** The radio value of a model file the user picked; catalog ids never contain a slash. */
 const customModel = "custom/file";
 
+const onThisMac = (
+  <Badge variant="outline">
+    <LaptopIcon aria-hidden="true" />
+    이 Mac에서만
+  </Badge>
+);
+
+/** What a model that runs on this Mac is good for, and what it needs before it can be used. */
+function localModelDetail({ id, byte_count, languages, installed }: LocalModel) {
+  if (byte_count === null && !installed) return errorCopy("bundled_model_unavailable").detail;
+  return [
+    byte_count === null ? "기본 모델 · 바로 사용" : null,
+    id === cohereModelId ? "더 정확함" : null,
+    `${languages.length}개 언어`,
+    byte_count === null ? null : `${formatBytes(byte_count)}${installed ? "" : " 다운로드 필요"}`,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+}
+
+function whisperModelDetail(model: WhisperModel, selected: boolean) {
+  return [
+    "Whisper",
+    formatBytes(model.byte_count),
+    model.english_only ? "영어 전용" : "다국어",
+    model.quantized ? "양자화" : null,
+    selected && !model.installed ? "다운로드 필요" : null,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+}
+
 /**
- * Which model transcribes, and what is on disk.
+ * Which model transcribes, where the recordings go for it, and what is on disk.
  *
- * Whisper has many sizes, so only the ones that matter now are listed: the selected one, the
- * two suggestions, and whatever is installed or on its way. The rest are one click away.
+ * Whisper has many sizes, so it stays folded until one of them is used. Then the ones that matter
+ * are listed: the selected one, the two suggestions, and whatever is installed or on its way.
  */
 export function ModelSection({
   persistence,
@@ -32,30 +64,39 @@ export function ModelSection({
   const saving = pending.get("model");
   const selected = view.selected_model;
   const server = view.server_model;
-  const onServer = selected.source === "server";
+  const whisperInUse = isWhisper(view);
   const inShortList = (model: WhisperModel) =>
-    model.installed ||
-    model.id === selected.id ||
     model.id === view.download?.model_id ||
-    model.id === suggestedModelId ||
-    model.id === lightModelId;
+    (whisperInUse &&
+      (model.installed ||
+        model.id === selected.id ||
+        model.id === suggestedModelId ||
+        model.id === lightModelId));
   // While every model is in view, choosing one must not move its row away from the pointer.
   const [heldList, setHeldList] = useState<ReadonlySet<string> | null>(null);
   const isListed = (model: WhisperModel) => heldList?.has(model.id) ?? inShortList(model);
   const others = view.models.filter((model) => !isListed(model));
 
-  const row = (model: WhisperModel) => (
-    <ModelRow
-      key={model.id}
-      model={model}
-      selected={selected.source === "catalog" && selected.id === model.id}
-      download={view.download}
-      saving={saving === model.id}
-      downloadPending={pending.get("download") ?? null}
-      onDownload={() => void persistence.download(model.id)}
-      onCancel={() => void persistence.cancelDownload()}
-    />
-  );
+  const download = (model: LocalModel | WhisperModel) => ({
+    model,
+    download: view.download,
+    saving: saving === model.id,
+    downloadPending: pending.get("download") ?? null,
+    onDownload: () => void persistence.download(model.id),
+    onCancel: () => void persistence.cancelDownload(),
+  });
+  const row = (model: WhisperModel) => {
+    const isSelected = selected.source === "catalog" && selected.id === model.id;
+    return (
+      <ModelRow
+        key={model.id}
+        {...download(model)}
+        selected={isSelected}
+        badge={model.id === lightModelId ? "메모리 절약" : undefined}
+        detail={whisperModelDetail(model, isSelected)}
+      />
+    );
+  };
 
   const whisperFiles = (
     <>
@@ -89,7 +130,7 @@ export function ModelSection({
     <SettingsSection
       id="transcription-model-title"
       title="전사 모델"
-      description="Whisper는 이 Mac에서 전사합니다. 전사할 때만 메모리에 올리며, 용량이 큰 모델일수록 더 씁니다."
+      description="서버 모델만 녹음을 밖으로 보냅니다. 나머지는 이 Mac에서 전사할 때만 메모리에 올립니다."
     >
       <RadioGroup
         className="gap-0 divide-y"
@@ -103,20 +144,30 @@ export function ModelSection({
         }
         onValueChange={(id) => void persistence.selectModel(id)}
       >
+        {view.local_models.map((model) => (
+          <ModelRow
+            key={model.id}
+            {...download(model)}
+            selected={selected.id === model.id}
+            badge={onThisMac}
+            badgeLabel="이 Mac에서만"
+            detail={localModelDetail(model)}
+          />
+        ))}
         <ModelField
           value={server.id}
           label={server.label}
-          badge="기본값"
-          saving={saving === server.id}
-          description={`${server.host} 서버에서 전사해 메모리를 거의 쓰지 않습니다.`}
-        >
-          {onServer ? null : (
-            <Badge variant={server.key === "saved" ? "secondary" : "outline"}>
-              {server.key === "saved" ? "준비됨" : "키 필요"}
+          badge={
+            <Badge variant="outline">
+              <CloudUploadIcon aria-hidden="true" />
+              서버
             </Badge>
-          )}
-        </ModelField>
-        {onServer ? <ServerKeyRow persistence={persistence} /> : null}
+          }
+          badgeLabel="서버"
+          saving={saving === server.id}
+          description={`녹음을 ${server.host}로 보냄 · 빠름 · ${serverLanguages.length}개 언어`}
+        />
+        <ServerConnection persistence={persistence} />
         {selected.source === "custom" ? (
           <ModelField
             value={customModel}
@@ -129,10 +180,14 @@ export function ModelSection({
           </ModelField>
         ) : null}
         {view.models.filter(isListed).map(row)}
-        {others.length > 0 || onServer ? (
+        {others.length > 0 || !whisperInUse ? (
           <FoldedRows
-            label={onServer ? "Whisper 모델과 폴더 더 보기" : `다른 모델 ${others.length}개 보기`}
-            openLabel={onServer ? "Whisper 모델과 폴더 접기" : "다른 모델 접기"}
+            label={
+              whisperInUse
+                ? `다른 Whisper 모델 ${others.length}개 보기`
+                : "Whisper 모델과 모델 폴더 보기"
+            }
+            openLabel={whisperInUse ? "다른 Whisper 모델 접기" : "Whisper 모델과 모델 폴더 접기"}
             onOpenChange={(open) =>
               setHeldList(
                 open ? new Set(view.models.filter(inShortList).map(({ id }) => id)) : null,
@@ -140,17 +195,20 @@ export function ModelSection({
             }
           >
             {others.map(row)}
-            {onServer ? whisperFiles : null}
+            {whisperInUse ? null : whisperFiles}
           </FoldedRows>
         ) : null}
       </RadioGroup>
-      {onServer ? null : whisperFiles}
+      {whisperInUse ? whisperFiles : null}
     </SettingsSection>
   );
 }
 
 function ModelRow({
   model,
+  detail,
+  badge,
+  badgeLabel,
   selected,
   saving,
   download,
@@ -158,7 +216,10 @@ function ModelRow({
   onDownload,
   onCancel,
 }: {
-  model: WhisperModel;
+  model: LocalModel | WhisperModel;
+  detail: string;
+  badge?: ReactNode;
+  badgeLabel?: string;
   selected: boolean;
   saving: boolean;
   download: TranscriptionSnapshot["download"];
@@ -167,43 +228,38 @@ function ModelRow({
   onDownload: () => void;
   onCancel: () => void;
 }) {
-  const received = download?.model_id === model.id ? download.received_bytes : null;
+  const running = download?.model_id === model.id ? download : null;
   const percent =
-    received === null || !download
-      ? null
-      : Math.min(100, Math.floor((received / download.total_bytes) * 100));
+    running && Math.min(100, Math.floor((running.received_bytes / running.total_bytes) * 100));
   return (
     <ModelField
       value={model.id}
       label={model.label}
-      badge={model.id === lightModelId ? "메모리 절약" : undefined}
+      badge={badge}
+      badgeLabel={badgeLabel}
       saving={saving}
       description={
-        percent !== null && received !== null
-          ? `${formatBytes(received)} / ${formatBytes(model.byte_count)} · ${percent}%`
-          : [
-              "Whisper",
-              formatBytes(model.byte_count),
-              model.english_only ? "영어 전용" : "다국어",
-              model.quantized ? "양자화" : null,
-              selected && !model.installed ? "다운로드 필요" : null,
-            ]
-              .filter(Boolean)
-              .join(" · ")
+        running
+          ? `${formatBytes(running.received_bytes)} / ${formatBytes(running.total_bytes)} · ${percent}%`
+          : detail
       }
       progress={
-        percent === null ? null : (
+        running ? (
           <Progress
             className="mt-1.5 h-1"
             value={percent}
             aria-label={`${model.label} 다운로드 ${percent}%`}
           />
-        )
+        ) : null
       }
     >
-      {model.installed ? (
+      {model.byte_count === null ? (
+        <Badge variant={model.installed ? "secondary" : "outline"}>
+          {model.installed ? "내장" : "파일 없음"}
+        </Badge>
+      ) : model.installed ? (
         <Badge variant="secondary">설치됨</Badge>
-      ) : percent !== null ? (
+      ) : running ? (
         <Button
           variant="outline"
           size="sm"
@@ -234,6 +290,7 @@ function ModelField({
   value,
   label,
   badge,
+  badgeLabel = typeof badge === "string" ? badge : undefined,
   saving = false,
   description,
   progress,
@@ -241,11 +298,13 @@ function ModelField({
 }: {
   value: string;
   label: string;
-  badge?: string;
+  badge?: ReactNode;
+  /** What the badge says, for the radio button's name. */
+  badgeLabel?: string;
   saving?: boolean;
   description: string | null;
   progress?: ReactNode;
-  children: ReactNode;
+  children?: ReactNode;
 }) {
   const id = `transcription-model-${value.replace("/", "-")}`;
   return (
@@ -256,13 +315,13 @@ function ModelField({
       <RadioGroupItem
         value={value}
         id={id}
-        aria-label={badge ? `${label}, ${badge}` : label}
+        aria-label={badgeLabel ? `${label}, ${badgeLabel}` : label}
         aria-describedby={`${id}-detail`}
       />
       <FieldContent className="min-w-0 gap-0.5">
         <FieldLabel htmlFor={id}>
           {label}
-          {badge ? <Badge variant="secondary">{badge}</Badge> : null}
+          {typeof badge === "string" ? <Badge variant="secondary">{badge}</Badge> : badge}
         </FieldLabel>
         <FieldDescription id={`${id}-detail`} className="tabular-nums">
           {description}

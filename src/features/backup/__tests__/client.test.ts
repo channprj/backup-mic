@@ -7,9 +7,12 @@ vi.mock("@tauri-apps/api/core", () => ({ invoke }));
 import {
   archiveBackupRule,
   cancelBackup,
+  cancelFolderChange,
   completeInitialSetup,
+  confirmFolderChange,
   confirmTrash,
   getAppSnapshot,
+  openPrivacySettings,
   prepareTrash,
   restoreDjiRule,
   saveBackupRule,
@@ -133,5 +136,23 @@ describe("typed Tauri client", () => {
       enabled: true,
       acknowledged: true,
     });
+  });
+
+  it("answers a folder change with one of the two choices only", async () => {
+    invoke.mockResolvedValue(completeFixture);
+    await confirmFolderChange("check_again");
+    expect(invoke).toHaveBeenLastCalledWith("confirm_folder_change", { answer: "check_again" });
+    await cancelFolderChange();
+    expect(invoke).toHaveBeenLastCalledWith("cancel_folder_change", undefined);
+
+    invoke.mockClear();
+    expect(() => confirmFolderChange("move" as never)).toThrow();
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it("opens the privacy settings without naming a target", async () => {
+    invoke.mockResolvedValue(undefined);
+    await openPrivacySettings();
+    expect(invoke).toHaveBeenCalledWith("open_privacy_settings");
   });
 });

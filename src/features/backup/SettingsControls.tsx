@@ -414,16 +414,22 @@ export function FolderRow({
   display,
   pending,
   locked = pending,
+  action,
+  chooseLabel,
   onOpen,
   onReset,
   onChoose,
 }: {
   label: string;
-  description?: string;
+  description?: ReactNode;
   display: string | null;
   pending: boolean;
   /** Set while the folder must not change, for example while something is written into it. */
   locked?: boolean;
+  /** What else helps while the folder cannot be used. */
+  action?: ReactNode;
+  /** Replaces "변경…" when choosing a folder is what the user has to do. */
+  chooseLabel?: string;
   onOpen?: () => void;
   /** Left out while the folder is already the default one. */
   onReset?: () => void;
@@ -466,9 +472,18 @@ export function FolderRow({
           </Button>
         ) : null}
       </div>
-      <Button variant="outline" aria-label={`${label} 변경`} disabled={locked} onClick={onChoose}>
-        변경…
-      </Button>
+      {/* Side by side they would leave no room for the path in the popover. */}
+      <div className="flex items-center gap-2 max-[420px]:flex-col max-[420px]:items-stretch">
+        {action}
+        <Button
+          variant={chooseLabel ? "default" : "outline"}
+          aria-label={chooseLabel ? undefined : `${label} 변경`}
+          disabled={locked}
+          onClick={onChoose}
+        >
+          {chooseLabel ?? "변경…"}
+        </Button>
+      </div>
     </SettingField>
   );
 }

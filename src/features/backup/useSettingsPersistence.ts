@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import type { BackupActions } from "./client";
-import type { AppSnapshot, BackupRule, BackupRuleDraft } from "./contracts";
+import type { AppSnapshot, BackupRule, BackupRuleDraft, FolderChangeAnswer } from "./contracts";
 import { describeError, type ActionError } from "./format";
 
 type Settings = AppSnapshot["settings"];
@@ -73,25 +73,38 @@ export function useSettingsPersistence(snapshot: AppSnapshot, actions: BackupAct
     }
   }
 
-  async function chooseDestination() {
-    if (destinationPending) return;
+  /** Resolves to whether Rust answered; the snapshot says whether the folder changed. */
+  async function changeDestination(operation: () => Promise<AppSnapshot>): Promise<boolean> {
+    if (destinationPending) return false;
     const previousDisplay = viewSnapshot.destination_display;
     setDestinationPending(true);
     setDestinationStatus(null);
     setActionError(null);
     try {
-      const persisted = await actions.chooseDestination();
-      setViewSnapshot((current) => ({
-        ...persisted,
-        settings: current.settings,
-      }));
+      const persisted = await operation();
+      setViewSnapshot((current) =>
+        persisted.revision < current.revision
+          ? current
+          : { ...persisted, settings: current.settings },
+      );
       if (persisted.destination_display && persisted.destination_display !== previousDisplay) {
         setDestinationStatus("백업 폴더를 변경했습니다.");
       }
+      return true;
     } catch (error) {
       setActionError(describeError(error, { fallback, title: "백업 폴더를 변경하지 못했습니다" }));
+      return false;
     } finally {
       setDestinationPending(false);
+    }
+  }
+
+  async function openPrivacySettings() {
+    setActionError(null);
+    try {
+      await actions.openPrivacySettings();
+    } catch (error) {
+      setActionError(describeError(error, { title: "시스템 설정을 열지 못했습니다" }));
     }
   }
 
@@ -144,7 +157,11 @@ export function useSettingsPersistence(snapshot: AppSnapshot, actions: BackupAct
     busyRuleId,
     setActionError,
     persistSetting,
-    chooseDestination,
+    chooseDestination: () => changeDestination(actions.chooseDestination),
+    confirmFolderChange: (answer: FolderChangeAnswer) =>
+      changeDestination(() => actions.confirmFolderChange(answer)),
+    cancelFolderChange: () => changeDestination(actions.cancelFolderChange),
+    openPrivacySettings,
     saveRule,
     archiveRule,
     restoreDjiRule,

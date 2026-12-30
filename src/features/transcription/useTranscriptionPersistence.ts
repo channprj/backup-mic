@@ -170,14 +170,20 @@ export function useTranscriptionPersistence(
         () =>
           modelId === view.server_model.id
             ? actions.selectServerModel()
-            : actions.selectWhisperModel(modelId),
+            : view.local_models.some(({ id }) => id === modelId)
+              ? actions.selectLocalModel(modelId)
+              : actions.selectWhisperModel(modelId),
         undefined,
         modelId,
       ),
     saveServerKey: (key: string) =>
       run("server_key", "API 키를 저장하지 못했습니다", () => actions.saveServerKey(key)),
-    deleteServerKey: () =>
-      run("server_key", "API 키를 삭제하지 못했습니다", () => actions.deleteServerKey()),
+    signInToServer: () =>
+      run("server_key", "로그인을 시작하지 못했습니다", () => actions.signInToServer()),
+    cancelServerSignIn: () =>
+      run("server_key", "로그인을 취소하지 못했습니다", () => actions.cancelServerSignIn()),
+    disconnectServer: () =>
+      run("server_key", "서버 연결을 해제하지 못했습니다", () => actions.deleteServerKey()),
     chooseCustomModel: () =>
       run(
         "model",
@@ -202,12 +208,12 @@ export function useTranscriptionPersistence(
       run(
         "download",
         "모델을 다운로드하지 못했습니다",
-        () => actions.downloadWhisperModel(modelId),
+        () => actions.downloadModel(modelId),
         undefined,
         modelId,
       ),
     cancelDownload: () =>
-      run("download", "다운로드를 중단하지 못했습니다", () => actions.cancelWhisperModelDownload()),
+      run("download", "다운로드를 중단하지 못했습니다", () => actions.cancelModelDownload()),
     transcribeNow: () => run("queue", "전사를 시작하지 못했습니다", () => actions.transcribeNow()),
     cancelTranscription: () =>
       run("queue", "전사를 중단하지 못했습니다", () => actions.cancelTranscription()),

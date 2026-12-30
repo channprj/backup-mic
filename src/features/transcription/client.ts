@@ -62,6 +62,19 @@ export function selectServerModel(): Promise<TranscriptionSnapshot> {
   return invokeSnapshot("select_server_model");
 }
 
+export function selectLocalModel(modelId: string): Promise<TranscriptionSnapshot> {
+  return invokeSnapshot("select_local_model", { modelId: modelIdSchema.parse(modelId) });
+}
+
+/** Opens the browser and returns at once; the outcome arrives in a later snapshot. */
+export function signInToServer(): Promise<TranscriptionSnapshot> {
+  return invokeSnapshot("sign_in_to_server");
+}
+
+export function cancelServerSignIn(): Promise<TranscriptionSnapshot> {
+  return invokeSnapshot("cancel_server_sign_in");
+}
+
 export function saveServerKey(key: string): Promise<TranscriptionSnapshot> {
   return invokeSnapshot("save_server_key", {
     key: z.string().regex(serverKeyPattern).parse(key),
@@ -108,16 +121,16 @@ export async function openTranscriptionFolder(
   });
 }
 
-export function downloadWhisperModel(
+export function downloadModel(
   modelId: string,
 ): Promise<TranscriptionSnapshot> {
-  return invokeSnapshot("download_whisper_model", {
+  return invokeSnapshot("download_model", {
     modelId: modelIdSchema.parse(modelId),
   });
 }
 
-export function cancelWhisperModelDownload(): Promise<TranscriptionSnapshot> {
-  return invokeSnapshot("cancel_whisper_model_download");
+export function cancelModelDownload(): Promise<TranscriptionSnapshot> {
+  return invokeSnapshot("cancel_model_download");
 }
 
 export function transcribeNow(): Promise<TranscriptionSnapshot> {
@@ -142,7 +155,10 @@ export const transcriptionClient = {
   saveTranscriptionOptions,
   saveTranscriptionDictionary,
   saveTranslationSettings,
+  selectLocalModel,
   selectServerModel,
+  signInToServer,
+  cancelServerSignIn,
   saveServerKey,
   deleteServerKey,
   selectWhisperModel,
@@ -150,8 +166,8 @@ export const transcriptionClient = {
   chooseTranscriptionFolder,
   resetTranscriptionFolder,
   openTranscriptionFolder,
-  downloadWhisperModel,
-  cancelWhisperModelDownload,
+  downloadModel,
+  cancelModelDownload,
   transcribeNow,
   cancelTranscription,
 };

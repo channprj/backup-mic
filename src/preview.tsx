@@ -25,7 +25,58 @@ const setup = appSnapshotSchema.parse({
   setup_state: "needs_destination",
 });
 
-const previews: Record<string, AppSnapshot> = { complete, copying, error: failure, setup };
+/** The backup folder in the given state, with nothing running. */
+function withStorage(
+  storage: Partial<NonNullable<AppSnapshot["storage"]>>,
+  change: Partial<AppSnapshot> = {},
+): AppSnapshot {
+  return appSnapshotSchema.parse({
+    ...completeFixture,
+    phase: "idle",
+    message_code: "idle",
+    storage: { ...completeFixture.storage, ...storage },
+    ...change,
+  });
+}
+
+const onArchive = { destination_display: "/Volumes/Archive/Backup Mic" };
+const diskMissing = withStorage(
+  { status: "volume_missing", volume_name: "Archive", free_bytes: null },
+  onArchive,
+);
+const folderChange = withStorage(
+  {},
+  {
+    folder_change: {
+      destination_display: "/Volumes/Archive/Backup Mic",
+      recording_count: 312,
+      recording_bytes: 48_200_000_000,
+      missing_count: 40,
+    },
+  },
+);
+
+const previews: Record<string, AppSnapshot> = {
+  complete,
+  copying,
+  error: failure,
+  setup,
+  "setup-review": withStorage({ cloud: "icloud" }, { setup_state: "needs_settings_review" }),
+  "setup-no-access": withStorage(
+    { status: "permission_denied", free_bytes: null },
+    { setup_state: "needs_settings_review" },
+  ),
+  "disk-missing": diskMissing,
+  "disk-missing-manual": {
+    ...diskMissing,
+    settings: { ...diskMissing.settings, automatic_backup: false },
+  },
+  "folder-missing": withStorage({ status: "folder_missing", free_bytes: null }),
+  "no-access": withStorage({ status: "permission_denied", free_bytes: null }),
+  icloud: withStorage({ cloud: "icloud" }),
+  cloud: withStorage({ cloud: "other" }),
+  "folder-change": folderChange,
+};
 
 const whisper = transcriptionSnapshotSchema.parse(transcriptionFixture);
 
@@ -39,16 +90,44 @@ function onServer(
     queued_count: 0,
   },
 ): TranscriptionSnapshot {
-  const { id, label } = whisper.server_model;
+  const { id, label, account } = whisper.server_model;
   return {
     ...whisper,
     selected_model: { source: "server", id, label, file_display: null, ready: key === "saved" },
-    server_model: { ...whisper.server_model, key },
+    server_model: { ...whisper.server_model, key, account: key === "saved" ? account : null },
     download: null,
     job: { ...whisper.job, failed_count: 0, ...job },
     error: null,
   };
 }
+
+/** A model on this Mac besides Whisper, at rest and without a server connection. */
+function onThisMac(
+  source: "tiny_asr" | "cohere",
+  installed = true,
+  change: Partial<TranscriptionSnapshot> = {},
+): TranscriptionSnapshot {
+  const idle = onServer("missing");
+  const model = whisper.local_models[source === "tiny_asr" ? 0 : 1];
+  return {
+    ...idle,
+    local_models: whisper.local_models.map((other) =>
+      other === model ? { ...other, installed } : other,
+    ),
+    selected_model: {
+      source,
+      id: model.id,
+      label: model.label,
+      file_display: null,
+      ready: installed,
+    },
+    ...change,
+  };
+}
+
+const signInError = (message_code: string) => ({
+  error: { code: "adapter", message_code, retryable: true, source_id: null, source_label: null },
+});
 
 const waiting = { current_item: null, percent: 0, queued_count: 3 };
 
@@ -63,6 +142,32 @@ const transcriptionPreviews: Record<string, TranscriptionSnapshot> = {
     ...onServer(),
     whisper: { ...whisper.whisper, language: "th" },
   },
+  "server-own-key": {
+    ...onServer(),
+    server_model: { ...whisper.server_model, account: null },
+  },
+  tiny: onThisMac("tiny_asr"),
+  "tiny-missing": onThisMac("tiny_asr", false, signInError("bundled_model_unavailable")),
+  "tiny-other-language": onThisMac("tiny_asr", true, {
+    whisper: { ...whisper.whisper, language: "fr" },
+  }),
+  "tiny-connected": onThisMac("tiny_asr", true, { server_model: whisper.server_model }),
+  "signing-in": onThisMac("tiny_asr", true, {
+    server_model: { ...onServer("missing").server_model, signing_in: true },
+  }),
+  "sign-in-pending": onThisMac("tiny_asr", true, signInError("server_sign_in_pending")),
+  cohere: onThisMac("cohere"),
+  "cohere-needed": onThisMac("cohere", false, {
+    job: { ...whisper.job, ...waiting, failed_count: 0, phase: "waiting_for_model" },
+  }),
+  "cohere-downloading": onThisMac("cohere", false, {
+    job: { ...whisper.job, ...waiting, failed_count: 0, phase: "waiting_for_model" },
+    download: {
+      model_id: "cohere-transcribe-2-q4",
+      received_bytes: 540_000_000,
+      total_bytes: 1_404_711_296,
+    },
+  }),
 };
 
 function Preview() {
@@ -120,6 +225,26 @@ function Preview() {
         setSnapshot(next);
         return next;
       },
+      confirmFolderChange: async (answer) => {
+        const change = snapshot.folder_change;
+        // The app looks through the picked folder, so the dialog is seen checking it.
+        await new Promise((resolve) => setTimeout(resolve, 800));
+        const next: AppSnapshot = {
+          ...snapshot,
+          revision: snapshot.revision + 1,
+          ...(answer === "new_only" && change
+            ? { destination_display: change.destination_display, folder_change: null }
+            : { folder_change: change && { ...change, missing_count: 12 } }),
+        };
+        setSnapshot(next);
+        return next;
+      },
+      cancelFolderChange: async () => {
+        const next = { ...snapshot, revision: snapshot.revision + 1, folder_change: null };
+        setSnapshot(next);
+        return next;
+      },
+      openPrivacySettings: async () => undefined,
       completeInitialSetup: async () => {
         const next: AppSnapshot = {
           ...snapshot,
@@ -201,13 +326,29 @@ function TranscriptionPreview() {
       saveTranslationSettings: (translation) => apply({ translation }),
       selectServerModel: () =>
         apply({ selected_model: onServer(snapshot.server_model.key).selected_model }),
+      selectLocalModel: (id) => {
+        const model = snapshot.local_models.find((local) => local.id === id)!;
+        return apply({
+          selected_model: {
+            source: model.byte_count === null ? "tiny_asr" : "cohere",
+            id,
+            label: model.label,
+            file_display: null,
+            ready: model.installed,
+          },
+        });
+      },
+      signInToServer: () =>
+        apply({ server_model: { ...snapshot.server_model, signing_in: true }, error: null }),
+      cancelServerSignIn: () =>
+        apply({ server_model: { ...snapshot.server_model, signing_in: false } }),
       saveServerKey: async () => {
         // Rust asks the server first, so the row is seen checking the key.
         await new Promise((resolve) => setTimeout(resolve, 1_500));
         return apply({ server_model: { ...snapshot.server_model, key: "saved" } });
       },
       deleteServerKey: () =>
-        apply({ server_model: { ...snapshot.server_model, key: "missing" } }),
+        apply({ server_model: { ...snapshot.server_model, key: "missing", account: null } }),
       selectWhisperModel: (id) =>
         apply({
           selected_model: {
@@ -222,15 +363,17 @@ function TranscriptionPreview() {
       chooseTranscriptionFolder: async () => snapshot,
       resetTranscriptionFolder: async () => snapshot,
       openTranscriptionFolder: async () => undefined,
-      downloadWhisperModel: (id) =>
+      downloadModel: (id) =>
         apply({
           download: {
             model_id: id,
             received_bytes: 0,
-            total_bytes: snapshot.models.find((model) => model.id === id)?.byte_count ?? 1,
+            total_bytes:
+              [...snapshot.models, ...snapshot.local_models].find((model) => model.id === id)
+                ?.byte_count ?? 1,
           },
         }),
-      cancelWhisperModelDownload: () => apply({ download: null }),
+      cancelModelDownload: () => apply({ download: null }),
       transcribeNow: async () => snapshot,
       cancelTranscription: () =>
         apply({ job: { ...snapshot.job, phase: "idle", current_item: null, percent: 0 } }),

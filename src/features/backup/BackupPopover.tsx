@@ -1,9 +1,16 @@
 import type { BackupActions } from "./client";
 import type { AppSnapshot } from "./contracts";
 import { FailureAlert } from "./FailureAlert";
-import { isWaitingForDevice } from "./format";
+import { FolderChangeDialog } from "./FolderChangeDialog";
+import { isWaitingForDevice, storageProblem } from "./format";
 import { ActivityFeed, PopoverFooter, PopoverHeader } from "./PopoverChrome";
-import { ActiveStatus, FailureStatus, RecorderList, SettledStatus } from "./PopoverStatus";
+import {
+  ActiveStatus,
+  FailureStatus,
+  RecorderList,
+  SettledStatus,
+  StorageStatus,
+} from "./PopoverStatus";
 import { SetupFlow } from "./SetupFlow";
 import { TrashDialog } from "./TrashDialog";
 import { usePopoverActions } from "./usePopoverActions";
@@ -17,6 +24,14 @@ const activePhases = new Set([
   "verifying",
 ]);
 
+/** Failures that say what the folder's own status says, while it is shown. */
+const unusableFolderCodes = new Set([
+  "destination_volume_missing",
+  "destination_folder_missing",
+  "destination_permission_denied",
+  "destination_unavailable",
+]);
+
 interface BackupPopoverProps {
   snapshot: AppSnapshot;
   actions: BackupActions;
@@ -26,7 +41,15 @@ export function BackupPopover({ snapshot, actions }: BackupPopoverProps) {
   const setupComplete = snapshot.setup_state === "ready";
   const active = activePhases.has(snapshot.phase) || snapshot.current_stage !== null;
   const waitingForDevice = isWaitingForDevice(snapshot);
-  const failed = snapshot.phase === "error" || snapshot.phase === "partial_failure";
+  const problem = storageProblem(snapshot);
+  // A run that has started reports its own end. Waiting for a recorder would promise a backup
+  // that the folder does not allow.
+  const blocked = problem !== null && (!active || waitingForDevice);
+  const explained = (messageCode: string) => blocked && unusableFolderCodes.has(messageCode);
+  const failed =
+    !active &&
+    (snapshot.phase === "error" || snapshot.phase === "partial_failure") &&
+    !explained(snapshot.error?.message_code ?? snapshot.message_code);
   const mountedCount = snapshot.sources.filter(({ mounted }) => mounted).length;
   const {
     pending,
@@ -39,8 +62,9 @@ export function BackupPopover({ snapshot, actions }: BackupPopoverProps) {
     cancelCurrentBackup,
     prepare,
     confirm,
+    confirmFolderChange,
     dismissProposal,
-  } = usePopoverActions({ snapshot, actions, active, setupComplete });
+  } = usePopoverActions({ snapshot, actions, active, canBackUp: setupComplete && !blocked });
 
   const openLogs = () => runQuietly("logs", actions.openLogs);
 
@@ -49,7 +73,7 @@ export function BackupPopover({ snapshot, actions }: BackupPopoverProps) {
       <PopoverHeader
         mountedCount={mountedCount}
         setupComplete={setupComplete}
-        active={active}
+        canBackUp={!active && !blocked}
         busy={busy}
         pending={pending}
         onRefresh={() => void refreshAndBackup()}
@@ -60,18 +84,28 @@ export function BackupPopover({ snapshot, actions }: BackupPopoverProps) {
         {setupComplete ? (
           <>
             <section className="flex flex-col gap-3" aria-live="polite">
-              {active ? (
+              {blocked ? (
+                <StorageStatus
+                  key={problem.status}
+                  snapshot={snapshot}
+                  problem={problem}
+                  pending={pending}
+                  onChooseDestination={() => runQuietly("destination", actions.chooseDestination)}
+                  onOpenPrivacySettings={() => runQuietly("privacy", actions.openPrivacySettings)}
+                />
+              ) : active ? (
                 <ActiveStatus key={waitingForDevice ? "waiting" : "active"} snapshot={snapshot} />
-              ) : failed ? (
-                <FailureStatus snapshot={snapshot} busy={busy} onOpenLogs={openLogs} />
-              ) : (
+              ) : failed ? null : (
                 <SettledStatus
                   key={snapshot.phase}
                   snapshot={snapshot}
                   mountedCount={mountedCount}
                 />
               )}
-              {actionError ? (
+              {failed ? (
+                <FailureStatus snapshot={snapshot} busy={busy} onOpenLogs={openLogs} />
+              ) : null}
+              {actionError && !snapshot.folder_change && !explained(actionError.messageCode) ? (
                 <FailureAlert
                   failure={actionError}
                   busy={busy}
@@ -83,6 +117,7 @@ export function BackupPopover({ snapshot, actions }: BackupPopoverProps) {
             <RecorderList
               snapshot={snapshot}
               active={active}
+              storageUsable={problem === null}
               pending={pending}
               onPrepareTrash={prepare}
             />
@@ -102,12 +137,21 @@ export function BackupPopover({ snapshot, actions }: BackupPopoverProps) {
         busy={busy}
         pending={pending}
         cancelRequested={cancelRequested}
+        problem={blocked ? problem : null}
         logAvailable={snapshot.current_log_available}
         onRefresh={() => void refreshAndBackup()}
         onCancel={() => void cancelCurrentBackup()}
         onOpenDestination={() => runQuietly("open", actions.openDestination)}
         onOpenLogs={openLogs}
         onQuit={() => runQuietly("quit", actions.quitApp)}
+      />
+
+      <FolderChangeDialog
+        snapshot={snapshot}
+        busy={pending === "folder-change"}
+        failure={actionError}
+        onConfirm={confirmFolderChange}
+        onCancel={() => runQuietly("folder-change", actions.cancelFolderChange)}
       />
 
       <TrashDialog

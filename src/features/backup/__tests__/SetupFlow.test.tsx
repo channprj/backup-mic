@@ -15,6 +15,7 @@ const needsReview = {
 function actions(overrides: Partial<SetupActions> = {}): SetupActions {
   return {
     chooseDestination: vi.fn().mockResolvedValue(needsReview),
+    openPrivacySettings: vi.fn().mockResolvedValue(undefined),
     completeInitialSetup: vi.fn().mockResolvedValue(complete),
     setAutomaticBackup: vi.fn().mockResolvedValue(needsReview),
     setM4aConversion: vi.fn().mockResolvedValue(needsReview),
@@ -45,12 +46,29 @@ describe("SetupFlow", () => {
     expect(screen.getByRole("switch", { name: "WAV 백업 후 M4A로 변환" })).toBeChecked();
     expect(screen.getByRole("switch", { name: "백업 후 휴지통으로 이동" })).not.toBeChecked();
     expect(screen.getByRole("switch", { name: "로그인할 때 시작" })).toBeChecked();
-    expect(screen.getByText(/DJI Mic Mini 2S/)).toBeInTheDocument();
+    expect(screen.getByText("DJI Mic Mini 2S")).toBeInTheDocument();
     expect(screen.getByText(/T01 · T02/)).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "설정 확인 완료" }));
     await waitFor(() => expect(setupActions.completeInitialSetup).toHaveBeenCalledOnce());
     expect(await screen.findByText("백업 준비가 끝났습니다")).toBeInTheDocument();
+  });
+
+  it("says why the picked folder cannot be used and opens System Settings", () => {
+    const setupActions = actions();
+    render(
+      <SetupFlow
+        snapshot={{
+          ...needsReview,
+          storage: { ...complete.storage!, status: "permission_denied", free_bytes: null },
+        }}
+        actions={setupActions}
+        busy={false}
+      />,
+    );
+    expect(screen.getByText("이 폴더에 접근할 권한이 없습니다")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "시스템 설정 열기" }));
+    expect(setupActions.openPrivacySettings).toHaveBeenCalledOnce();
   });
 
   it("keeps automatic Trash behind the same acknowledgement used in Settings", async () => {

@@ -13,6 +13,9 @@ function renderSettings(snapshot: AppSnapshot = complete, transcription?: ReactN
     backupNow: vi.fn().mockResolvedValue(undefined),
     cancelBackup: vi.fn().mockResolvedValue(undefined),
     chooseDestination: vi.fn().mockResolvedValue(complete),
+    confirmFolderChange: vi.fn().mockResolvedValue(complete),
+    cancelFolderChange: vi.fn().mockResolvedValue(complete),
+    openPrivacySettings: vi.fn().mockResolvedValue(undefined),
     completeInitialSetup: vi.fn().mockResolvedValue(complete),
     saveBackupRule: vi.fn().mockResolvedValue(complete),
     archiveBackupRule: vi.fn().mockResolvedValue(complete),
@@ -393,5 +396,80 @@ describe("SettingsView", () => {
       screen.getByText("전사 탭 내용"),
       "the transcribe tab stays mounted once visited",
     ).not.toBeVisible();
+  });
+
+  it("answers a folder change in its dialog and closes when the folder is adopted", async () => {
+    const asking: AppSnapshot = {
+      ...complete,
+      folder_change: {
+        destination_display: "~/Music/Backup Mic",
+        recording_count: 312,
+        recording_bytes: 48_200_000_000,
+        missing_count: 40,
+      },
+    };
+    const { actions } = renderSettings();
+    actions.chooseDestination.mockResolvedValueOnce({ ...asking, revision: complete.revision + 1 });
+    fireEvent.click(screen.getByRole("button", { name: "백업 폴더 변경" }));
+    const dialog = await screen.findByRole("alertdialog", { name: "백업 폴더를 바꿀까요?" });
+    expect(screen.queryByText("백업 폴더를 변경했습니다.")).not.toBeInTheDocument();
+
+    actions.confirmFolderChange.mockRejectedValueOnce({ message_code: "operation_busy" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "바꾸기" }));
+    await waitFor(() => expect(within(dialog).getByRole("alert")).toBeInTheDocument());
+    expect(
+      screen.getAllByRole("alert", { hidden: true }),
+      "the window behind does not repeat it",
+    ).toHaveLength(1);
+
+    actions.confirmFolderChange.mockResolvedValueOnce({
+      ...asking,
+      revision: complete.revision + 2,
+      folder_change: { ...asking.folder_change!, missing_count: 3 },
+    });
+    fireEvent.click(within(dialog).getByRole("radio", { name: "이미 옮겼어요" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "바꾸기" }));
+    expect(await within(dialog).findByText(/아직 3개가 없습니다/)).toBeInTheDocument();
+    expect(actions.confirmFolderChange).toHaveBeenLastCalledWith("check_again");
+
+    actions.confirmFolderChange.mockResolvedValueOnce({
+      ...complete,
+      revision: complete.revision + 3,
+      destination_display: "~/Music/Backup Mic",
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "바꾸기" }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument());
+    expect(screen.getByRole("status")).toHaveTextContent("백업 폴더를 변경했습니다.");
+  });
+
+  it("keeps the old folder when the change is cancelled", async () => {
+    const { actions } = renderSettings({
+      ...complete,
+      folder_change: {
+        destination_display: "~/Music/Backup Mic",
+        recording_count: 312,
+        recording_bytes: 48_200_000_000,
+        missing_count: 40,
+      },
+    });
+    actions.cancelFolderChange.mockResolvedValueOnce({
+      ...complete,
+      revision: complete.revision + 1,
+    });
+    fireEvent.keyDown(screen.getByRole("alertdialog"), { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument());
+    expect(actions.cancelFolderChange).toHaveBeenCalledOnce();
+    expect(actions.confirmFolderChange).not.toHaveBeenCalled();
+    expect(screen.getByText("~/Documents/Backup Mic")).toBeInTheDocument();
+  });
+
+  it("explains System Settings that did not open", async () => {
+    const { actions } = renderSettings({
+      ...complete,
+      storage: { ...complete.storage!, status: "permission_denied", free_bytes: null },
+    });
+    actions.openPrivacySettings.mockRejectedValueOnce({ message_code: "unknown" });
+    fireEvent.click(screen.getByRole("button", { name: "시스템 설정 열기" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("시스템 설정을 열지 못했습니다");
   });
 });

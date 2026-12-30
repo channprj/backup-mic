@@ -22,10 +22,10 @@ import { FolderSetting } from "./FolderSetting";
 import { ModelSection } from "./ModelSection";
 import {
   formatChoices,
-  isServerLanguage,
+  isWhisper,
   jobSummary,
   languageChoices,
-  serverLanguageChoices,
+  modelLanguages,
 } from "./options";
 import { TranslationSection } from "./TranslationSection";
 import { useTranscriptionPersistence, type RowState } from "./useTranscriptionPersistence";
@@ -72,7 +72,9 @@ export function TranscriptionView({
   const [editingDictionary, setEditingDictionary] = useState(false);
   const onServer = view.selected_model.source === "server";
   const { language } = view.whisper;
-  const languageKnown = !onServer || isServerLanguage(language);
+  const languages = modelLanguages(view);
+  const isSupported = (code: string) =>
+    code === "auto" || languages === null || languages.includes(code);
   const failure =
     persistence.actionError ??
     (view.error
@@ -87,7 +89,7 @@ export function TranscriptionView({
         description={
           onServer
             ? `백업한 녹음과 사전 단어를 ${view.server_model.host}로 보내 전사합니다. 전사를 끄면 보내지 않습니다.`
-            : "백업한 녹음을 이 Mac의 Whisper로 전사합니다. 녹음은 외부로 보내지 않습니다."
+            : `백업한 녹음을 이 Mac의 ${isWhisper(view) ? "Whisper" : view.selected_model.label}로 전사합니다. 녹음은 외부로 보내지 않습니다.`
         }
       >
         <SettingRow
@@ -118,14 +120,14 @@ export function TranscriptionView({
           id="transcription-language"
           label="언어"
           description={
-            !languageKnown
-              ? `고른 언어(${languageChoices.find(({ value }) => value === language)?.label ?? language})는 서버가 지원하지 않아 자동으로 감지합니다.`
+            !isSupported(language)
+              ? `고른 언어(${languageChoices.find(({ value }) => value === language)?.label ?? language})는 이 모델이 지원하지 않아 자동으로 감지합니다.`
               : onServer
                 ? "자동 감지는 서버가 녹음을 듣고 언어를 판단합니다."
                 : "자동 감지는 녹음 앞부분으로 언어를 판단합니다."
           }
-          value={languageKnown ? language : "auto"}
-          choices={onServer ? serverLanguageChoices : languageChoices}
+          value={isSupported(language) ? language : "auto"}
+          choices={languageChoices.filter(({ value }) => isSupported(value))}
           {...rowState("options", "language")}
           onChange={(next) => void persistence.saveOptions({ whisper: { language: next } })}
         />
@@ -137,7 +139,11 @@ export function TranscriptionView({
         <FolderSetting
           folder="output"
           label="전사 결과 폴더"
-          description="백업 폴더와 같은 하위 폴더 구조로 저장합니다."
+          description={
+            view.output_directory_is_default
+              ? "백업 폴더 안에 같은 하위 폴더 구조로 저장합니다."
+              : "백업 폴더와 같은 하위 폴더 구조로 저장합니다."
+          }
           display={view.output_directory_display}
           isDefault={view.output_directory_is_default}
           persistence={persistence}
@@ -166,14 +172,14 @@ export function TranscriptionView({
         onSave={(change) => void persistence.saveTranslation(change)}
       />
 
-      {onServer ? null : (
+      {isWhisper(view) ? (
         <WhisperOptionsSection
           whisper={view.whisper}
           row={(field) => rowState("options", field)}
           onChange={(whisper) => void persistence.saveOptions({ whisper })}
           onReset={() => void persistence.resetWhisperOptions()}
         />
-      )}
+      ) : null}
     </SettingsPane>
   );
 }

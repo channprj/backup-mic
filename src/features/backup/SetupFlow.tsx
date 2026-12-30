@@ -10,13 +10,15 @@ import type { BackupActions } from "./client";
 import type { AppSnapshot } from "./contracts";
 import { FailureAlert } from "./FailureAlert";
 import { describeError, type ActionError } from "./format";
-import { FolderRow, SettingRow } from "./SettingsControls";
+import { SettingRow } from "./SettingsControls";
+import { StorageRows } from "./StorageRows";
 
 type SetupSettingKey = keyof AppSnapshot["settings"];
 
 export type SetupActions = Pick<
   BackupActions,
   | "chooseDestination"
+  | "openPrivacySettings"
   | "completeInitialSetup"
   | "setAutomaticBackup"
   | "setM4aConversion"
@@ -65,6 +67,15 @@ export function SetupFlow({ snapshot, actions, busy }: SetupFlowProps) {
 
   async function chooseDestination() {
     await run("destination", actions.chooseDestination, "백업 폴더를 설정하지 못했습니다");
+  }
+
+  async function openPrivacySettings() {
+    setActionError(null);
+    try {
+      await actions.openPrivacySettings();
+    } catch (error) {
+      setActionError(describeError(error, { title: "시스템 설정을 열지 못했습니다" }));
+    }
   }
 
   async function persistSetting(
@@ -164,12 +175,12 @@ export function SetupFlow({ snapshot, actions, busy }: SetupFlowProps) {
         description="아래 값은 지금 바꿀 수 있으며, 확인을 마칠 때까지 백업은 시작되지 않습니다."
       >
         <Card className="gap-0 divide-y overflow-hidden py-0">
-          <FolderRow
-            label="백업 폴더"
-            display={viewSnapshot.destination_display}
+          <StorageRows
+            snapshot={viewSnapshot}
             pending={pending === "destination"}
             locked={locked}
             onChoose={() => void chooseDestination()}
+            onOpenPrivacySettings={() => void openPrivacySettings()}
           />
           {settings.map(({ key, ...setting }) => (
             <SettingRow

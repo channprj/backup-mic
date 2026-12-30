@@ -40,7 +40,9 @@ import {
   isWaitingForDevice,
   retirementOutcomeLabel,
   takesTurns,
+  type StorageProblem,
 } from "./format";
+import { chooseFolderAgain, storageIcons } from "./StorageRows";
 
 /** Phases that come before anything is copied, when there is nothing to count yet. */
 const findingPhases: ReadonlyArray<AppSnapshot["phase"]> = [
@@ -238,6 +240,66 @@ export function SettledStatus({
   );
 }
 
+/** Why the backup folder cannot be used and what to do about it. A missing disk only waits. */
+export function StorageStatus({
+  snapshot,
+  problem,
+  pending,
+  onChooseDestination,
+  onOpenPrivacySettings,
+}: {
+  snapshot: AppSnapshot;
+  problem: StorageProblem;
+  pending: string | null;
+  onChooseDestination: () => void;
+  onOpenPrivacySettings: () => void;
+}) {
+  const Icon = storageIcons[problem.status];
+  const waiting = problem.status === "volume_missing";
+  const working = pending === "destination" || pending === "privacy";
+  return (
+    <Card className={enter}>
+      <CardHeader>
+        <CardTitle className="text-base leading-snug">{problem.title}</CardTitle>
+        <CardDescription>{problem.detail}</CardDescription>
+        <CardAction
+          className={cn(
+            "flex size-9 items-center justify-center rounded-full",
+            waiting ? "bg-muted text-muted-foreground" : "bg-warning/10 text-warning",
+          )}
+        >
+          <Icon className="size-5" aria-hidden="true" />
+        </CardAction>
+      </CardHeader>
+      <CardContent>
+        <div className="flex items-center justify-between gap-3 border-t pt-3">
+          <dl className="min-w-0">
+            <dt className="text-xs text-muted-foreground">백업 폴더</dt>
+            <dd className="select-text">{snapshot.destination_display}</dd>
+          </dl>
+          {waiting ? null : (
+            <Button
+              disabled={pending !== null}
+              onClick={
+                problem.status === "folder_missing" ? onChooseDestination : onOpenPrivacySettings
+              }
+            >
+              {working ? (
+                <span className="absolute">
+                  <Spinner />
+                </span>
+              ) : null}
+              <span className={working ? "opacity-0" : undefined}>
+                {problem.status === "folder_missing" ? chooseFolderAgain : "시스템 설정 열기"}
+              </span>
+            </Button>
+          )}
+        </div>
+      </CardContent>
+    </Card>
+  );
+}
+
 export function Fact({ label, value }: { label: string; value: string }) {
   return (
     <div className="flex min-w-0 flex-col gap-0.5">
@@ -278,16 +340,20 @@ export function FailureStatus({
 export function RecorderList({
   snapshot,
   active,
+  storageUsable,
   pending,
   onPrepareTrash,
 }: {
   snapshot: AppSnapshot;
   active: boolean;
+  /** Without the backup its original cannot be verified, so nothing is offered for the Trash. */
+  storageUsable: boolean;
   pending: string | null;
   onPrepareTrash: (sourceId: string) => Promise<void>;
 }) {
   if (snapshot.sources.length === 0) return null;
-  const verified = ["completed_deletion_pending", "nothing_new"].includes(snapshot.phase);
+  const verified =
+    storageUsable && ["completed_deletion_pending", "nothing_new"].includes(snapshot.phase);
   return (
     <section aria-label="녹음기 상태">
       <Card className="gap-0 py-0">
