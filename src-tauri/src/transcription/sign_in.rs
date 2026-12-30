@@ -71,25 +71,34 @@ impl From<EngineError> for SignInError {
     }
 }
 
-/// Signs in, saves the key in the Keychain, and returns the e-mail address of the account.
+/// What the server gives for a sign-in.
+#[derive(Deserialize)]
+pub struct Issued {
+    pub key: String,
+    /// The address of the account the key is for.
+    pub email: String,
+}
+
+/// Signs in and returns what `keep` makes of the key.
 ///
 /// Blocking, for up to ten minutes. `open` gets the address for the browser and tells whether it
-/// could be opened. A key that is returned is saved, even when `cancel` was set at the last
-/// moment.
-pub fn sign_in(
+/// could be opened. A key that `keep` fails on is deleted on the server.
+pub fn sign_in<T>(
     server: &Server,
     cancel: &AtomicBool,
     open: impl FnOnce(&str) -> bool,
-) -> Result<String, SignInError> {
-    sign_in_within(TIMEOUT, server, cancel, open)
+    keep: impl FnOnce(&Issued) -> Result<T, SignInError>,
+) -> Result<T, SignInError> {
+    sign_in_within(TIMEOUT, server, cancel, open, keep)
 }
 
-fn sign_in_within(
+fn sign_in_within<T>(
     timeout: Duration,
     server: &Server,
     cancel: &AtomicBool,
     open: impl FnOnce(&str) -> bool,
-) -> Result<String, SignInError> {
+    keep: impl FnOnce(&Issued) -> Result<T, SignInError>,
+) -> Result<T, SignInError> {
     let until = Instant::now() + timeout;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     listener.set_nonblocking(true)?;
@@ -105,23 +114,19 @@ fn sign_in_within(
         return Err(SignInError::Failed);
     }
     let (browser, answer) = wait_for_answer(listener, &state, until, cancel)?;
-    let result = answer.and_then(|code| connect(server, &code, &verifier, cancel));
+    let result = answer.and_then(|code| connect(server, &code, &verifier, cancel, keep));
     respond(browser, "200 OK", message(&result));
     result
 }
 
-/// Trades the code for a key and saves it in place of an earlier one.
-fn connect(
+/// Trades the code for a key and has it kept.
+fn connect<T>(
     server: &Server,
     code: &str,
     verifier: &str,
     cancel: &AtomicBool,
-) -> Result<String, SignInError> {
-    #[derive(Deserialize)]
-    struct Issued {
-        key: String,
-        email: String,
-    }
+    keep: impl FnOnce(&Issued) -> Result<T, SignInError>,
+) -> Result<T, SignInError> {
     let body = serde_json::json!({ "code": code, "verifier": verifier, "name": "Backup Mic" });
     let config = format!(
         "header = \"Content-Type: application/json\"\ndata = \"{}\"\n",
@@ -152,32 +157,24 @@ fn connect(
     if !is_key(&issued.key) {
         return Err(SignInError::Failed);
     }
-    let earlier = server.keychain.read().unwrap_or_default();
-    let saved = save(server, &issued.key, cancel);
-    // Nobody has a use for the other key from here on, and it would never expire.
-    let unused = match saved {
-        Ok(()) => earlier.filter(|key| *key != issued.key),
-        Err(_) => Some(issued.key),
-    };
-    if let Some(key) = unused {
-        let _ = server.revoke_key(&key);
+    let kept = check(server, &issued.key, cancel).and_then(|()| keep(&issued));
+    if kept.is_err() {
+        // Nobody has a use for the key, and it would never expire.
+        let _ = server.revoke_key(&issued.key);
     }
-    saved.map(|()| issued.email)
+    kept
 }
 
-fn save(server: &Server, key: &str, cancel: &AtomicBool) -> Result<(), SignInError> {
+fn check(server: &Server, key: &str, cancel: &AtomicBool) -> Result<(), SignInError> {
     if cancel.load(Ordering::SeqCst) {
         return Err(SignInError::Cancelled);
     }
-    let checked = server.engine(key.to_owned()).check(cancel);
-    if cancel.load(Ordering::SeqCst) {
-        return Err(SignInError::Cancelled);
+    match server.engine(key.to_owned()).check(cancel) {
+        Err(EngineError::Cancelled) => Err(SignInError::Cancelled),
+        Err(EngineError::KeyRejected) => Err(SignInError::Failed),
+        // A server that does not answer has only just issued the key.
+        Ok(()) | Err(_) => Ok(()),
     }
-    // A server that does not answer has only just issued the key.
-    if checked == Err(EngineError::KeyRejected) {
-        return Err(SignInError::Failed);
-    }
-    server.keychain.save(key).map_err(|_| SignInError::Storage)
 }
 
 /// A connection whose request is still coming in.
@@ -250,7 +247,7 @@ fn wait_for_answer(
                     None => respond(
                         visitor.stream,
                         "404 Not Found",
-                        message(&Err(SignInError::Failed)),
+                        message::<()>(&Err(SignInError::Failed)),
                     ),
                 },
                 Ok(None) if Instant::now() < visitor.until => visitors.push(visitor),
@@ -294,7 +291,7 @@ fn read_answer(request: &str, host: &str, state: &str) -> Option<Result<String, 
     }
 }
 
-const fn message(result: &Result<String, SignInError>) -> &'static str {
+const fn message<T>(result: &Result<T, SignInError>) -> &'static str {
     match result {
         Ok(_) => "Backup Mic에 연결했습니다. 이 창을 닫아도 됩니다.",
         Err(SignInError::Cancelled) => "로그인을 취소했습니다. 이 창을 닫아도 됩니다.",
@@ -375,7 +372,7 @@ fn base64url(bytes: &[u8]) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::{process::Command, thread};
 
     use super::*;
@@ -384,18 +381,18 @@ mod tests {
         transcription::server::tests::{Fake, KEY, answer},
     };
 
-    const CODE: &str = "code-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    pub(in crate::transcription) const CODE: &str = "code-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
     const ISSUED: &str = r#"{"key":"sk-example-AAAAAAAAAAAAAAAA_-","email":"someone@example.com"}"#;
 
     /// What a browser can tell from the address it is given.
-    struct Browser {
+    pub(in crate::transcription) struct Browser {
         port: u16,
         state: String,
         challenge: String,
     }
 
     impl Browser {
-        fn given(url: &str) -> Self {
+        pub(in crate::transcription) fn given(url: &str) -> Self {
             let value = |name: &str| {
                 let rest = url.split_once(&format!("{name}=")).unwrap().1;
                 rest.split('&').next().unwrap().to_owned()
@@ -429,7 +426,7 @@ mod tests {
         }
 
         /// Comes back from the sign-in with `answer`.
-        fn bring(&self, answer: &str) -> String {
+        pub(in crate::transcription) fn bring(&self, answer: &str) -> String {
             self.get(&format!("/?{answer}&state={}", self.state))
         }
     }
@@ -443,6 +440,15 @@ mod tests {
         })
     }
 
+    /// Saves the key and gives the account, as the app does.
+    fn keep(server: &Server) -> impl FnOnce(&Issued) -> Result<String, SignInError> {
+        |issued| {
+            let saved = server.keychain.save(&issued.key);
+            saved.map_err(|_| SignInError::Storage)?;
+            Ok(issued.email.clone())
+        }
+    }
+
     /// Signs in at `server` while `browse` plays the browser on another thread.
     fn with_browser<T: Send>(
         server: &Server,
@@ -451,11 +457,13 @@ mod tests {
     ) -> (Result<String, SignInError>, T) {
         thread::scope(|scope| {
             let mut browser = None;
-            let result = sign_in_within(Duration::from_secs(20), server, cancel, |url| {
+            let open = |url: &str| {
                 let given = Browser::given(url);
                 browser = Some(scope.spawn(move || browse(&given)));
                 true
-            });
+            };
+            let timeout = Duration::from_secs(20);
+            let result = sign_in_within(timeout, server, cancel, open, keep(server));
             (result, browser.unwrap().join().unwrap())
         })
     }
@@ -485,16 +493,10 @@ mod tests {
     }
 
     #[test]
-    fn a_sign_in_saves_the_key_and_takes_the_earlier_one_back() {
+    fn a_sign_in_gets_a_key_that_the_server_takes() {
         let directory = tempfile::tempdir().unwrap();
-        let fake = Fake::answering(vec![
-            answer(200, "", ISSUED),
-            answer(200, "", "{}"),
-            answer(204, "", ""),
-        ]);
+        let fake = Fake::answering(vec![answer(200, "", ISSUED), answer(200, "", "{}")]);
         let server = at(&fake, &directory);
-        let earlier = KEY.replace('A', "B");
-        server.keychain.save(&earlier).unwrap();
 
         let (result, (page, challenged, closed)) =
             with_browser(&server, &AtomicBool::new(false), |browser| {
@@ -517,8 +519,6 @@ mod tests {
         assert_eq!(body["name"], "Backup Mic");
         assert_eq!(challenge(body["verifier"].as_str().unwrap()), challenged);
         assert!(asked[1].starts_with("GET /v1/models HTTP/1.1\r\n"));
-        assert!(asked[2].starts_with("DELETE /api/app-key HTTP/1.1\r\n"));
-        assert!(asked[2].contains(&earlier));
     }
 
     #[test]
@@ -687,10 +687,11 @@ mod tests {
                 port = Browser::given(url).port;
                 true
             },
+            keep(&server),
         );
         assert_eq!(result, Err(SignInError::TimedOut));
         assert!(is_closed(port));
-        let refused = sign_in(&server, &AtomicBool::new(false), |_| false);
+        let refused = sign_in(&server, &AtomicBool::new(false), |_| false, keep(&server));
         assert_eq!(refused, Err(SignInError::Failed), "no browser");
     }
 
@@ -784,6 +785,7 @@ mod tests {
                         });
                         true
                     },
+                    keep(&server),
                 )
             })
         };
@@ -806,6 +808,7 @@ mod tests {
         assert_eq!(sign_in_as(admin).as_deref(), Ok("admin@example.com"));
         let second = server.keychain.read().unwrap().unwrap();
         assert_ne!(first, second);
+        assert_eq!(server.revoke_key(&first), Ok(()));
         assert_eq!(check(&first), Err(EngineError::KeyRejected));
         assert_eq!(check(&second), Ok(()));
 

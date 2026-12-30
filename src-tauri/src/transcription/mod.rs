@@ -54,7 +54,7 @@ use models::{
     CurlFetcher, DownloadError, install_model, model_installed, model_path, regular_file_len,
 };
 use server::{KeyError, Server};
-use sign_in::SignInError;
+use sign_in::{Issued, SignInError};
 
 pub const TRANSCRIPTION_SNAPSHOT_EVENT: &str = "transcription-snapshot-changed";
 const DOWNLOAD_PUBLISH_INTERVAL: Duration = Duration::from_millis(500);
@@ -121,6 +121,14 @@ struct Runtime {
     /// Cancels the sign-in that is open in the browser, while there is one.
     sign_in: Option<Arc<AtomicBool>>,
     error: Option<PublicError>,
+}
+
+/// What came of saving the key of a sign-in.
+struct KeptKey {
+    /// The key of an earlier sign-in that it took the place of.
+    earlier: Option<String>,
+    /// Whether the account and the choice of the server could be stored too.
+    settings: Result<(), CoreError>,
 }
 
 struct ActiveDownload {
@@ -286,10 +294,14 @@ impl TranscriptionService {
         self.inner.server.check_key(key)?;
         // Before the key is saved, or the sign-in could still put its own in place of it.
         self.cancel_sign_in();
-        let issued = self.issued_server_key();
-        self.inner.server.keychain.save(key)?;
-        *self.inner.server_key.lock() = Some(ServerKeyDto::Saved);
-        self.forget_server_account()?;
+        let issued = {
+            let _save_guard = self.inner.save.blocking_lock();
+            let issued = self.issued_server_key();
+            self.inner.server.keychain.save(key)?;
+            *self.inner.server_key.lock() = Some(ServerKeyDto::Saved);
+            self.forget_server_account()?;
+            issued
+        };
         self.request_run();
         self.revoke(issued.filter(|issued| issued != key));
         Ok(())
@@ -299,13 +311,17 @@ impl TranscriptionService {
     /// sign-in issued is deleted on the server too.
     pub fn delete_server_key(&self) -> Result<(), KeyError> {
         self.cancel_sign_in();
-        let issued = self.issued_server_key();
-        self.inner.server.keychain.delete()?;
-        *self.inner.server_key.lock() = Some(ServerKeyDto::Missing);
-        if self.settings().model == ModelChoice::Server {
-            self.cancel_job();
-        }
-        self.forget_server_account()?;
+        let issued = {
+            let _save_guard = self.inner.save.blocking_lock();
+            let issued = self.issued_server_key();
+            self.inner.server.keychain.delete()?;
+            *self.inner.server_key.lock() = Some(ServerKeyDto::Missing);
+            if self.settings().model == ModelChoice::Server {
+                self.cancel_job();
+            }
+            self.forget_server_account()?;
+            issued
+        };
         self.wake();
         self.revoke(issued);
         Ok(())
@@ -349,14 +365,21 @@ impl TranscriptionService {
         let spawned = std::thread::Builder::new()
             .name("server-sign-in".to_owned())
             .spawn(move || {
-                let result = sign_in::sign_in(&service.inner.server, &cancel, |address| {
-                    thread_app.opener().open_url(address, None::<&str>).is_ok()
-                });
+                let result = sign_in::sign_in(
+                    &service.inner.server,
+                    &cancel,
+                    |address| thread_app.opener().open_url(address, None::<&str>).is_ok(),
+                    |issued| service.keep_issued_key(&cancel, issued),
+                );
                 let is_signed_in = result.is_ok();
-                service.finish_sign_in(&cancel, result);
+                let earlier = service.finish_sign_in(&cancel, result);
                 service.publish(&thread_app);
                 if is_signed_in {
                     window::return_to_settings(&thread_app);
+                }
+                if earlier.is_some() {
+                    service.revoke(earlier);
+                    service.publish(&thread_app);
                 }
             });
         if spawned.is_err() {
@@ -373,22 +396,45 @@ impl TranscriptionService {
         }
     }
 
-    /// Takes over what a sign-in brought. A key counts even when the sign-in was cancelled or
-    /// replaced at the last moment, because it is in the Keychain then. Blocking.
-    fn finish_sign_in(&self, cancel: &Arc<AtomicBool>, result: Result<String, SignInError>) {
-        let failure = match result {
-            Ok(account) => {
-                *self.inner.server_key.lock() = Some(ServerKeyDto::Saved);
-                let _save_guard = self.inner.save.blocking_lock();
-                let saved = self.update_settings(&clock::now_string(), |settings| {
-                    settings.server_account = Some(account);
-                    settings.model = ModelChoice::Server;
-                    Ok(())
-                });
+    /// Saves the key of a sign-in together with whose it is, unless the sign-in was cancelled.
+    /// Blocking.
+    fn keep_issued_key(
+        &self,
+        cancel: &AtomicBool,
+        issued: &Issued,
+    ) -> Result<KeptKey, SignInError> {
+        let _save_guard = self.inner.save.blocking_lock();
+        if cancel.load(Ordering::SeqCst) {
+            return Err(SignInError::Cancelled);
+        }
+        let earlier = self.issued_server_key().filter(|key| *key != issued.key);
+        let keychain = &self.inner.server.keychain;
+        keychain
+            .save(&issued.key)
+            .map_err(|_| SignInError::Storage)?;
+        *self.inner.server_key.lock() = Some(ServerKeyDto::Saved);
+        let settings = self.update_settings(&clock::now_string(), |settings| {
+            settings.server_account = Some(issued.email.clone());
+            settings.model = ModelChoice::Server;
+            Ok(())
+        });
+        Ok(KeptKey { earlier, settings })
+    }
+
+    /// Takes over how a sign-in ended, and returns the earlier key for [`Self::revoke`]. A key
+    /// that was kept counts even when the sign-in was cancelled or replaced right afterwards.
+    fn finish_sign_in(
+        &self,
+        cancel: &Arc<AtomicBool>,
+        result: Result<KeptKey, SignInError>,
+    ) -> Option<String> {
+        let (earlier, failure) = match result {
+            Ok(kept) => {
                 self.request_run();
-                saved.err().map(|_| "setting_save_failed")
+                let failure = kept.settings.err().map(|_| "setting_save_failed");
+                (kept.earlier, failure)
             }
-            Err(error) => error.message_code(),
+            Err(error) => (None, error.message_code()),
         };
         let is_current = {
             let mut runtime = self.inner.runtime.lock();
@@ -405,11 +451,12 @@ impl TranscriptionService {
             );
             self.inner.runtime.lock().error = Some(public);
         }
+        earlier
     }
 
-    /// Forgets whose key it was, once the key is another one or gone. Blocking.
+    /// Forgets whose key it was, once the key is another one or gone. Blocking: callers hold
+    /// `save` from before they change the key, so that no sign-in stores its account in between.
     fn forget_server_account(&self) -> Result<(), KeyError> {
-        let _save_guard = self.inner.save.blocking_lock();
         if self.settings().server_account.is_none() {
             return Ok(());
         }
@@ -806,10 +853,13 @@ mod tests {
     use backup_core::{ledger::Ledger, transcription::WhisperOptions};
 
     use super::server::tests::{Fake, answer};
+    use super::sign_in::tests::{Browser, CODE};
     use super::*;
     use crate::platform::macos::{folder::FolderIdentity, keychain::throwaway};
 
     const KEY: &str = "sk-example-AAAAAAAAAAAAAAAA_-";
+
+    const NEXT: &str = "sk-example-BBBBBBBBBBBBBBBB_-";
 
     /// Nothing listens there, so a key is saved without an answer about it.
     const NOWHERE: &str = "http://127.0.0.1:1";
@@ -969,13 +1019,26 @@ mod tests {
         cancel
     }
 
+    /// The server gives `key` for a sign-in, which ends with it unless it was cancelled.
+    fn bring_key(service: &TranscriptionService, cancel: &Arc<AtomicBool>, key: &str) {
+        let kept = service.keep_issued_key(cancel, &issued(key, "person@example.com"));
+        let earlier = service.finish_sign_in(cancel, kept);
+        assert_eq!(earlier, None);
+    }
+
+    fn issued(key: &str, email: &str) -> Issued {
+        Issued {
+            key: key.to_owned(),
+            email: email.to_owned(),
+        }
+    }
+
     #[test]
     fn a_finished_sign_in_connects_the_account_and_chooses_the_server() {
         let (service, _root) = service();
         let cancel = open_sign_in(&service);
         assert!(service.snapshot().server_model.signing_in);
-        service.inner.server.keychain.save(KEY).unwrap();
-        service.finish_sign_in(&cancel, Ok("person@example.com".to_owned()));
+        bring_key(&service, &cancel, KEY);
 
         let snapshot = service.snapshot();
         assert!(!snapshot.server_model.signing_in);
@@ -1006,6 +1069,7 @@ mod tests {
     fn a_sign_in_that_was_replaced_leaves_the_next_one_alone() {
         let (service, _root) = service();
         let earlier = open_sign_in(&service);
+        let kept = service.keep_issued_key(&earlier, &issued(KEY, "person@example.com"));
         service.cancel_sign_in();
         assert!(earlier.load(Ordering::SeqCst));
         let next = open_sign_in(&service);
@@ -1015,8 +1079,7 @@ mod tests {
         assert!(!next.load(Ordering::SeqCst));
 
         // The key of a sign-in that was cancelled too late is in the Keychain all the same.
-        service.inner.server.keychain.save(KEY).unwrap();
-        service.finish_sign_in(&earlier, Ok("person@example.com".to_owned()));
+        service.finish_sign_in(&earlier, kept);
         assert_eq!(
             service.snapshot().server_model.account.as_deref(),
             Some("person@example.com")
@@ -1035,9 +1098,11 @@ mod tests {
         service.save_server_key(KEY).unwrap();
         assert!(!service.snapshot().server_model.signing_in);
         assert!(cancel.load(Ordering::SeqCst));
-        service.finish_sign_in(&cancel, Err(SignInError::Cancelled));
+        bring_key(&service, &cancel, NEXT);
         assert_eq!(message_code(&service), None);
-        assert_eq!(service.server_key(), ServerKeyDto::Saved);
+        assert_eq!(service.snapshot().server_model.account, None);
+        let saved = service.inner.server.keychain.read();
+        assert_eq!(saved.unwrap().as_deref(), Some(KEY), "it came too late");
 
         let cancel = open_sign_in(&service);
         service.delete_server_key().unwrap();
@@ -1046,13 +1111,59 @@ mod tests {
     }
 
     #[test]
+    fn the_account_is_stored_before_the_earlier_key_is_deleted_on_the_server() {
+        let next = format!(r#"{{"key":"{NEXT}","email":"second@example.com"}}"#);
+        let server = Fake::answering(vec![
+            answer(200, "", &next),
+            answer(200, "", "{}"),
+            answer(502, "", ""),
+        ]);
+        let (service, root) = service_with_server_at(&server.origin);
+        bring_key(&service, &open_sign_in(&service), KEY);
+
+        let cancel = open_sign_in(&service);
+        let kept = sign_in::sign_in(
+            &service.inner.server,
+            &cancel,
+            |address| {
+                let browser = Browser::given(address);
+                std::thread::spawn(move || browser.bring(&format!("code={CODE}")));
+                true
+            },
+            |issued| service.keep_issued_key(&cancel, issued),
+        );
+        assert_eq!(server.asked.lock().unwrap().len(), 2, "no key is deleted");
+        let stored = Ledger::open(root.path().join("ledger.sqlite3")).unwrap();
+        let stored = stored.read_transcription_settings().unwrap();
+        assert_eq!(stored.server_account.as_deref(), Some("second@example.com"));
+        let saved = service.inner.server.keychain.read();
+        assert_eq!(saved.unwrap().as_deref(), Some(NEXT));
+
+        let earlier = service.finish_sign_in(&cancel, kept);
+        assert_eq!(earlier.as_deref(), Some(KEY));
+        assert_eq!(message_code(&service), None);
+        service.revoke(earlier);
+        assert!(server.asked()[2].starts_with("DELETE /api/app-key "));
+        assert_eq!(
+            message_code(&service).as_deref(),
+            Some("server_key_not_revoked")
+        );
+    }
+
+    #[test]
+    fn a_key_the_user_made_is_not_deleted_on_the_server_by_a_sign_in() {
+        let (service, _root) = service();
+        service.save_server_key(KEY).unwrap();
+        bring_key(&service, &open_sign_in(&service), NEXT);
+        assert_eq!(service.server_key(), ServerKeyDto::Saved);
+    }
+
+    #[test]
     fn only_a_key_from_a_sign_in_is_deleted_on_the_server_and_a_failure_is_told() {
         let server = Fake::answering(vec![answer(204, "", "")]);
         let (service, _root) = service_with_server_at(&server.origin);
         let sign_in = |service: &TranscriptionService| {
-            service.inner.server.keychain.save(KEY).unwrap();
-            let cancel = open_sign_in(service);
-            service.finish_sign_in(&cancel, Ok("person@example.com".to_owned()));
+            bring_key(service, &open_sign_in(service), KEY);
         };
         sign_in(&service);
         service.delete_server_key().unwrap();
@@ -1166,7 +1277,6 @@ mod tests {
 
     #[test]
     fn a_refused_key_waits_for_another_one_or_another_try() {
-        const NEXT: &str = "sk-example-BBBBBBBBBBBBBBBB_-";
         let (service, _root) = service();
         choose(&service, ModelChoice::Server);
         assert_eq!(service.save_server_key(" short "), Err(KeyError::Rejected));
