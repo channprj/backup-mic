@@ -448,6 +448,15 @@ describe("TranscriptionView", () => {
     expect(actions.cancelTranscription).toHaveBeenCalledOnce();
   });
 
+  it("says it is preparing until the first part of a recording is done", () => {
+    renderView({ ...fixture, job: { ...fixture.job, percent: 0 } });
+    expect(screen.getByText("준비 중")).toBeInTheDocument();
+    expect(screen.queryByText("0%")).not.toBeInTheDocument();
+    expect(screen.getByRole("progressbar", { name: "전사 진행률" })).not.toHaveAttribute(
+      "aria-valuenow",
+    );
+  });
+
   it("opens and changes the output folder through Rust", () => {
     const { actions } = renderView();
     fireEvent.click(

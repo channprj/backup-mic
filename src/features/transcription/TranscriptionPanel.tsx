@@ -5,7 +5,7 @@ import { Progress } from "@/components/ui/progress";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
-import { enter } from "@/lib/utils";
+import { cn, enter } from "@/lib/utils";
 import { SnapshotUnavailable } from "../backup/FailureAlert";
 import { errorCopy, formatTime } from "../backup/format";
 import {
@@ -206,6 +206,8 @@ function JobRow({
 }) {
   const { job } = view;
   const transcribing = job.phase === "transcribing";
+  // Decoding and loading the model come first and can take minutes on a busy Mac.
+  const preparing = job.percent === 0;
   const lastCompleted = formatTime(job.last_completed_at);
   const waiting = transcribing ? Math.max(job.queued_count - 1, 0) : 0;
   const counts = [
@@ -222,8 +224,14 @@ function JobRow({
       >
         {transcribing ? (
           <>
-            <span className="font-semibold text-primary tabular-nums" aria-live="off">
-              {job.percent}%
+            <span
+              className={cn(
+                "font-semibold tabular-nums",
+                preparing ? "text-muted-foreground" : "text-primary",
+              )}
+              aria-live="off"
+            >
+              {preparing ? "준비 중" : `${job.percent}%`}
             </span>
             <Button variant="outline" aria-label="중단" disabled={pending} onClick={onCancel}>
               {pending ? <Spinner /> : <SquareIcon />}
@@ -239,7 +247,7 @@ function JobRow({
       </SettingField>
       {transcribing ? (
         <div className={`px-4 pb-3.5 ${enter}`} aria-live="off">
-          <Progress value={job.percent} aria-label={`전사 진행률 ${job.percent}%`} />
+          <Progress value={preparing ? undefined : job.percent} aria-label="전사 진행률" />
         </div>
       ) : null}
     </div>
