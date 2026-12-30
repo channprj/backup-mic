@@ -25,7 +25,7 @@ pub struct Segment {
     pub text: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Transcript {
     /// The language transcribed in, detected or as configured. Cohere's model does not say which
     /// one it detected.

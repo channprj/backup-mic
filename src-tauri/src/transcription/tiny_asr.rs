@@ -1,7 +1,7 @@
 //! TinyASR, the model that comes with the app. It runs on the CPU, and hears one language at a
 //! time.
 
-use std::{ops::Range, path::Path};
+use std::{collections::BTreeMap, ops::Range, path::Path};
 
 use speech_helper::{
     EngineError, SAMPLE_RATE, Segment, Transcript,
@@ -29,10 +29,14 @@ const LANGUAGE_DETECTOR: &str = "tinylid.bin";
 const THREADS: usize = 2;
 /// How much of the recording is read at a time.
 const READ_SAMPLES: usize = 10 * SAMPLE_RATE;
-/// How much is searched for speech at a time to tell the language, and how much speech settles
-/// it. A cough at the start must not choose the language of an hour.
+/// The language is told in at most this many places of a recording, so a greeting in another
+/// language does not choose it for the hour that follows.
+const PLACES: usize = 8;
+/// How much is searched for speech at a time in one of them, and how much speech settles it.
 const LISTEN_SAMPLES: usize = 60 * SAMPLE_RATE;
 const ENOUGH_SPEECH: usize = 10 * SAMPLE_RATE;
+/// With less speech than this a stretch is taken to be in the recording's own language.
+const ANOTHER_LANGUAGE: usize = 3 * SAMPLE_RATE;
 
 /// Silence put before what the model listens to: it misses a sentence that starts right away.
 const LEAD: usize = SAMPLE_RATE * 6 / 10;
@@ -81,31 +85,52 @@ impl TinyAsrEngine {
         terms: &[String],
         progress: impl Fn(i32),
     ) -> Result<Transcript, EngineError> {
-        let language = match pack_for(language) {
-            Some(_) => Some(language.to_owned()),
-            None => detect_language(wav, folder)?,
+        let terms = terms.iter().map(String::as_str).collect::<Vec<_>>();
+        let whole = 0..wav.samples();
+        let detector = match pack_for(language) {
+            Some(_) => None,
+            None => Some(Detector::load(folder)?),
         };
-        let Some((language, pack)) =
-            language.and_then(|language| pack_for(&language).map(|pack| (language, pack)))
-        else {
-            // Nobody speaks.
-            return Ok(Transcript {
-                language: None,
-                segments: Vec::new(),
-            });
+        let language = match &detector {
+            None => language.to_owned(),
+            Some(detector) => match detector.most_spoken(wav, &whole)? {
+                Some((language, _)) => language,
+                // Nobody speaks.
+                None => return Ok(Transcript::default()),
+            },
         };
-        let listener = Listener {
-            models: self.models_for(folder, pack)?,
-            language: &language,
-            terms: &terms.iter().map(String::as_str).collect::<Vec<_>>(),
-        };
-        let first = listener.listen(wav, 0..wav.samples(), DEFAULT_BEAM, progress)?;
+        let first =
+            self.listener(folder, &language, &terms)?
+                .listen(wav, whole, DEFAULT_BEAM, progress)?;
         let segments = listen_again(wav, first, |wav, stretch| {
-            listener.listen(wav, stretch, SECOND_BEAM, |_| {})
+            let spoken = match &detector {
+                None => language.clone(),
+                Some(detector) => match detector.most_spoken(wav, &stretch)? {
+                    None => return Ok(Vec::new()),
+                    Some((spoken, speech)) if speech >= ANOTHER_LANGUAGE => spoken,
+                    Some(_) => language.clone(),
+                },
+            };
+            self.listener(folder, &spoken, &terms)?
+                .listen(wav, stretch, SECOND_BEAM, |_| {})
         })?;
         Ok(Transcript {
-            language: Some(language),
+            language: (!segments.is_empty()).then_some(language),
             segments,
+        })
+    }
+
+    fn listener<'a>(
+        &'a mut self,
+        folder: &Path,
+        language: &'a str,
+        terms: &'a [&'a str],
+    ) -> Result<Listener<'a>, EngineError> {
+        let pack = pack_for(language).ok_or(EngineError::BundledModelUnavailable)?;
+        Ok(Listener {
+            models: self.models_for(folder, pack)?,
+            language,
+            terms,
         })
     }
 
@@ -146,9 +171,7 @@ impl Listener<'_> {
         let mut lines = Vec::new();
         let mut start = stretch.start;
         while start < stretch.end {
-            let samples = wav
-                .read(start, READ_SAMPLES.min(stretch.end - start))
-                .map_err(|_| EngineError::DecodeFailed)?;
+            let samples = read(wav, start, READ_SAMPLES.min(stretch.end - start))?;
             transcription.push(&samples);
             for words in transcription.by_ref() {
                 lines.extend(heard(&words).lines(samples_to_ms(stretch.start)));
@@ -214,9 +237,7 @@ fn without_words(lines: &[Segment], stretch: &Range<usize>) -> Vec<Range<usize>>
 fn away_from_words(wav: &mut PcmWav, stretch: &Range<usize>) -> Result<Range<usize>, EngineError> {
     let recording_end = wav.samples();
     let mut quietest = |from: usize, count: usize| {
-        wav.read(from, count)
-            .map(|samples| from + quietest_cut(&samples, count, SAMPLE_RATE / 5))
-            .map_err(|_| EngineError::DecodeFailed)
+        read(wav, from, count).map(|samples| from + quietest_cut(&samples, count, SAMPLE_RATE / 5))
     };
     let start = match stretch.start {
         0 => 0,
@@ -229,27 +250,56 @@ fn away_from_words(wav: &mut PcmWav, stretch: &Range<usize>) -> Result<Range<usi
     Ok(start..end)
 }
 
-/// Which of the model's languages is spoken, or `None` when nobody speaks.
-fn detect_language(wav: &mut PcmWav, folder: &Path) -> Result<Option<String>, EngineError> {
-    let unavailable = |_| EngineError::BundledModelUnavailable;
-    let mut detector =
-        lid::Model::from_file(folder.join(LANGUAGE_DETECTOR)).map_err(unavailable)?;
-    let vad = std::fs::read(folder.join(VAD)).map_err(|_| EngineError::BundledModelUnavailable)?;
-    detector.set_vad(&vad).map_err(unavailable)?;
-    detector.set_threads(THREADS);
-    let mut speech = Vec::new();
-    let mut start = 0;
-    while speech.len() < ENOUGH_SPEECH && start < wav.samples() {
-        let samples = wav
-            .read(start, LISTEN_SAMPLES)
-            .map_err(|_| EngineError::DecodeFailed)?;
-        speech.extend(detector.speech(&samples).unwrap_or_default());
-        start += samples.len();
+fn read(wav: &mut PcmWav, start: usize, count: usize) -> Result<Vec<f32>, EngineError> {
+    wav.read(start, count)
+        .map_err(|_| EngineError::DecodeFailed)
+}
+
+/// Tells which of the model's languages is spoken.
+struct Detector {
+    model: lid::Model,
+    languages: Vec<&'static str>,
+}
+
+impl Detector {
+    fn load(folder: &Path) -> Result<Self, EngineError> {
+        let unavailable = |_| EngineError::BundledModelUnavailable;
+        let mut model =
+            lid::Model::from_file(folder.join(LANGUAGE_DETECTOR)).map_err(unavailable)?;
+        let vad =
+            std::fs::read(folder.join(VAD)).map_err(|_| EngineError::BundledModelUnavailable)?;
+        model.set_vad(&vad).map_err(unavailable)?;
+        model.set_threads(THREADS);
+        Ok(Self {
+            model,
+            languages: PACKS.map(|(_, languages)| languages).concat(),
+        })
     }
-    let languages = PACKS.map(|(_, languages)| languages).concat();
-    Ok(detector
-        .detect(&speech, &languages)
-        .map(|(language, _)| language))
+
+    /// The language of most of the speech in `stretch` and how much speech told it, or `None` when
+    /// nobody speaks.
+    fn most_spoken(
+        &self,
+        wav: &mut PcmWav,
+        stretch: &Range<usize>,
+    ) -> Result<Option<(String, usize)>, EngineError> {
+        let places = (stretch.len() / LISTEN_SAMPLES).clamp(1, PLACES);
+        let mut told = BTreeMap::<_, usize>::new();
+        for place in 0..places {
+            let mut start = stretch.start + stretch.len() * place / places;
+            let end = stretch.start + stretch.len() * (place + 1) / places;
+            let mut speech = Vec::new();
+            while speech.len() < ENOUGH_SPEECH && start < end {
+                let samples = read(wav, start, LISTEN_SAMPLES.min(end - start))?;
+                speech.extend(self.model.speech(&samples).unwrap_or_default());
+                start += samples.len();
+            }
+            if let Some((language, _)) = self.model.detect(&speech, &self.languages) {
+                *told.entry(language).or_default() += speech.len();
+            }
+        }
+        Ok(told.into_iter().max_by_key(|(_, speech)| *speech))
+    }
 }
 
 /// The words of one piece, which ends where a sentence does.

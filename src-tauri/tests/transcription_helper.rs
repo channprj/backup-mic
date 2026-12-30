@@ -91,9 +91,14 @@ impl Fixture {
     }
 }
 
-/// One second of mono 16-bit silence.
+/// One second of silence.
 fn write_silence(path: &Path, rate: u32) {
-    let data_size = rate * 2;
+    write_wav(path, rate, &vec![0; rate as usize * 2]);
+}
+
+/// Mono 16-bit samples.
+fn write_wav(path: &Path, rate: u32, samples: &[u8]) {
+    let data_size = u32::try_from(samples.len()).unwrap();
     let mut wav = Vec::new();
     wav.extend_from_slice(b"RIFF");
     wav.extend_from_slice(&(36 + data_size).to_le_bytes());
@@ -102,12 +107,12 @@ fn write_silence(path: &Path, rate: u32) {
     wav.extend_from_slice(&1_u16.to_le_bytes());
     wav.extend_from_slice(&1_u16.to_le_bytes());
     wav.extend_from_slice(&rate.to_le_bytes());
-    wav.extend_from_slice(&data_size.to_le_bytes());
+    wav.extend_from_slice(&(rate * 2).to_le_bytes());
     wav.extend_from_slice(&2_u16.to_le_bytes());
     wav.extend_from_slice(&16_u16.to_le_bytes());
     wav.extend_from_slice(b"data");
     wav.extend_from_slice(&data_size.to_le_bytes());
-    wav.resize(wav.len() + data_size as usize, 0);
+    wav.extend_from_slice(samples);
     fs::write(path, wav).unwrap();
 }
 
@@ -471,6 +476,53 @@ fn the_bundled_model_detects_the_language_of_synthesized_speech() {
         let heard = text(&transcript);
         assert!(heard.contains(first), "the start is missing: {heard}");
     }
+}
+
+/// Run like the test above.
+#[test]
+#[ignore = "needs BACKUP_MIC_TINY_ASR and macOS voices"]
+fn a_greeting_in_another_language_does_not_choose_the_language() {
+    let fixture = Fixture::new();
+    let folder = fixture.directory.path();
+    let samples = |voice, sentence| {
+        let wav = fs::read(speak(folder, voice, sentence)).unwrap();
+        let data = wav.windows(4).position(|name| name == b"data").unwrap();
+        wav[data + 8..].to_vec()
+    };
+    let minute = 60 * 48_000 * 2;
+    let mut recording = samples(
+        "Samantha",
+        "Hello everyone, and thank you for coming today. We are going to talk about the recorder, \
+         and about how it is backed up. After that there will be time for questions, so please \
+         write them down while you listen. Now let us begin with the first topic of the day.",
+    );
+    recording.resize(minute, 0);
+    let rest = samples(
+        "Yuna",
+        "오늘 회의에서 새로운 녹음기 백업 방법을 이야기했습니다.",
+    );
+    while recording.len() < 4 * minute {
+        recording.extend_from_slice(&rest);
+    }
+    let wav = folder.join("greeting.wav");
+    write_wav(&wav, 48_000, &recording);
+
+    let (transcript, _) = HelperEngine::new(fixture.executable.clone())
+        .transcribe(
+            &wav,
+            Some(&LocalModel::TinyAsr(path_from("BACKUP_MIC_TINY_ASR"))),
+            &WhisperOptions {
+                language: "auto".to_owned(),
+                ..WhisperOptions::default()
+            },
+            &DictionaryContext::default(),
+            &AtomicBool::new(false),
+            Box::new(|_| {}),
+        )
+        .unwrap();
+    println!("{}", text(&transcript));
+    assert_eq!(transcript.language.as_deref(), Some("ko"));
+    assert!(text(&transcript).contains("오늘"));
 }
 
 fn text(transcript: &Transcript) -> String {
