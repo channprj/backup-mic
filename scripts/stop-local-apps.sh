@@ -12,12 +12,18 @@ legacy_identifier="$2"
 expected_command="$3"
 legacy_command="$4"
 
+# The app, with or without arguments (it is also its own transcription helper), and the helper
+# that ships beside it. A helper ends with the app; one that is stuck must not outlive an update.
+programs=("$expected_command" "$legacy_command" "${expected_command%/*}/cohere-helper")
+
 running_pids() {
-  local pid command
+  local pid command program
   while read -r pid command; do
-    if [[ "$command" == "$expected_command" || "$command" == "$legacy_command" ]]; then
-      echo "$pid"
-    fi
+    for program in "${programs[@]}"; do
+      if [[ "$command" == "$program" || "$command" == "$program "* ]]; then
+        echo "$pid"
+      fi
+    done
   done < <(ps -axo pid=,command=)
 }
 

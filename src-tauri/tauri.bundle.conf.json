@@ -1,0 +1,14 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "bundle": {
+    "macOS": {
+      "files": {
+        "MacOS/cohere-helper": "target/bundle-input/cohere-helper-aarch64-apple-darwin"
+      }
+    },
+    "resources": {
+      "target/bundle-input/tinyasr/": "tinyasr/",
+      "licenses/": "licenses/"
+    }
+  }
+}

@@ -1,0 +1,24 @@
+Third-party software and models distributed with or downloaded by Backup Mic.
+
+TinyASR, its speech models and its language identification model
+  https://huggingface.co/TelegramMessenger/TinyASR
+  Apache License 2.0 (TinyASR-LICENSE.txt)
+  The models were trained primarily on YODAS v3 (ESPnet,
+  https://huggingface.co/datasets/espnet/yodas3), licensed CC BY 3.0
+  (https://creativecommons.org/licenses/by/3.0/).
+
+Silero VAD
+  https://github.com/snakers4/silero-vad
+  MIT License (SileroVAD-LICENSE.txt)
+
+Cohere Transcribe 2 model weights, downloaded on request
+  https://huggingface.co/CohereLabs/cohere-transcribe-2.0
+  GGUF conversion: https://huggingface.co/handy-computer/cohere-transcribe-2.0-gguf
+  Apache License 2.0 (CohereTranscribe-LICENSE.txt)
+
+transcribe.cpp
+  MIT License (transcribe.cpp-LICENSE.txt), with ggml (ggml-LICENSE.txt),
+  miniz (miniz-LICENSE.txt) and Silero VAD (SileroVAD-LICENSE.txt)
+
+whisper.cpp
+  MIT License (whisper.cpp-LICENSE.txt)
