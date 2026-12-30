@@ -97,6 +97,7 @@ impl AppState {
         if !destination_configured || setup_state != SetupStateDto::Ready {
             return Err(CoreError::InvalidRequest);
         }
+        self.check_destination()?;
         if !canonical_destination_is_separate(&destination, &source_roots) {
             return Err(CoreError::InvalidRequest);
         }
@@ -180,6 +181,15 @@ impl AppState {
     }
 
     pub fn begin_operation(&self) -> Result<OperationGuard, CoreError> {
+        self.admit(true)
+    }
+
+    /// Keeps runs out while the backup folder changes, without counting as one.
+    pub(super) fn hold_operation(&self) -> Result<OperationGuard, CoreError> {
+        self.admit(false)
+    }
+
+    fn admit(&self, is_work: bool) -> Result<OperationGuard, CoreError> {
         if self.operation_reserved.load(Ordering::SeqCst) || self.closing.load(Ordering::SeqCst) {
             return Err(CoreError::Busy);
         }
@@ -193,14 +203,14 @@ impl AppState {
                 self.operation_active.store(false, Ordering::SeqCst);
                 return Err(CoreError::Busy);
             }
-            self.work_active.store(true, Ordering::SeqCst);
+            self.work_active.store(is_work, Ordering::SeqCst);
             *installed = cancellation.clone();
         }
         Ok(OperationGuard {
             active: Arc::clone(&self.operation_active),
             cancellation,
             reservation: None,
-            work: Some(Arc::clone(&self.work_active)),
+            work: is_work.then(|| Arc::clone(&self.work_active)),
         })
     }
 

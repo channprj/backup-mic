@@ -9,6 +9,23 @@ use crate::hash::hash_file;
 
 use super::{AdditionalDeletionCandidate, DeletionCandidate};
 
+/// The canonical folder a candidate's copy is in: `destination_root`, or the earlier backup folder
+/// its ledger row names, which must be reachable and must not be the recorder.
+pub(super) fn candidate_root(
+    source_root: &Path,
+    destination_root: &Path,
+    archive_root: Option<&Path>,
+) -> Result<PathBuf, CoreError> {
+    let Some(archive_root) = archive_root else {
+        return Ok(destination_root.to_path_buf());
+    };
+    let root = fs::canonicalize(archive_root).map_err(|_| CoreError::DeletionPreflightRefused)?;
+    if source_root.starts_with(&root) || root.starts_with(source_root) {
+        return Err(CoreError::DeletionPreflightRefused);
+    }
+    Ok(root)
+}
+
 pub(super) fn verify_source(
     root: &Path,
     candidate: &DeletionCandidate,

@@ -105,6 +105,8 @@ pub struct DeletionCandidate {
     pub destination_relative_path: PathBuf,
     pub destination_size: u64,
     pub destination_sha256: String,
+    /// The backup folder the copy is in, when that is not the snapshot's.
+    pub archive_root: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,6 +119,8 @@ pub struct AdditionalDeletionCandidate {
     pub destination_relative_path: PathBuf,
     pub destination_size: u64,
     pub destination_sha256: String,
+    /// The backup folder the copy is in, when that is not the snapshot's.
+    pub archive_root: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -375,6 +379,7 @@ mod tests {
                 destination_relative_path: destination_relative,
                 destination_size: digest.size,
                 destination_sha256: digest.sha256,
+                archive_root: None,
             });
         }
         ledger

@@ -1,7 +1,7 @@
 use backup_core::{
     error::CoreError,
     initial_setup::{DESTINATION_SETTING, INITIAL_SETUP_SETTING, InitialSetupMarker},
-    ledger::Ledger,
+    ledger::{DestinationRecord, Ledger},
 };
 use rusqlite::Connection;
 use tempfile::tempdir;
@@ -16,7 +16,7 @@ fn fresh_destination_and_review_marker_persist_and_complete() {
 
     assert_eq!(ledger.initial_setup_marker().unwrap(), None);
     ledger
-        .persist_destination(r#""/tmp/Backup Mic""#, true, NOW)
+        .persist_destination(record(r#""/tmp/Backup Mic""#, true))
         .unwrap();
     assert_eq!(
         ledger.initial_setup_marker().unwrap(),
@@ -47,7 +47,7 @@ fn compatible_existing_destination_keeps_an_absent_marker() {
     let mut ledger = Ledger::open(directory.path().join("ledger.sqlite3")).unwrap();
 
     ledger
-        .persist_destination(r#""/tmp/Existing Backup""#, false, NOW)
+        .persist_destination(record(r#""/tmp/Existing Backup""#, false))
         .unwrap();
 
     assert_eq!(ledger.initial_setup_marker().unwrap(), None);
@@ -94,9 +94,18 @@ fn marker_failure_rolls_back_the_destination_in_the_same_transaction() {
     drop(connection);
 
     assert!(matches!(
-        ledger.persist_destination(r#""/tmp/Rolled Back""#, true, NOW),
+        ledger.persist_destination(record(r#""/tmp/Rolled Back""#, true)),
         Err(CoreError::Ledger(_))
     ));
     assert_eq!(ledger.setting(DESTINATION_SETTING).unwrap(), None);
     assert_eq!(ledger.initial_setup_marker().unwrap(), None);
+}
+
+fn record(path_json: &str, require_settings_review: bool) -> DestinationRecord<'_> {
+    DestinationRecord {
+        path_json,
+        identity_json: None,
+        require_settings_review,
+        updated_at: NOW,
+    }
 }

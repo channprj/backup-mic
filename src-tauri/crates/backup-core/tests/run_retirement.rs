@@ -132,6 +132,7 @@ fn fixture() -> Fixture {
             destination_relative_path: destination_relative,
             destination_size: destination_digest.size,
             destination_sha256: destination_digest.sha256,
+            archive_root: None,
         });
     }
 
@@ -187,6 +188,7 @@ fn fixture() -> Fixture {
             destination_relative_path: destination_relative,
             destination_size: digest.size,
             destination_sha256: digest.sha256,
+            archive_root: None,
         });
     }
     ledger

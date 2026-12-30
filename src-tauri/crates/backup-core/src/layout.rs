@@ -9,7 +9,7 @@ use crate::{
     artifact::OutputFormat,
     backup::CancellationToken,
     deletion::TrashAdapter,
-    destination::recording_archive_directory,
+    destination::{PathTaken, recording_archive_directory},
     error::CoreError,
     hash::{HASH_BUFFER_BYTES, bypass_cache, hash_file, open_uncached},
     ledger::{Ledger, VerifiedRecording},
@@ -90,6 +90,9 @@ fn migrate_dji_recording(
     cancellation: &CancellationToken,
     recording: &VerifiedRecording,
 ) -> Result<Option<LayoutMigration>, CoreError> {
+    if recording.archive_root.is_some() {
+        return Ok(None);
+    }
     let source = ledger.source(&recording.source_id)?;
     let rule = ledger
         .backup_rule(&source.rule_id)?
@@ -110,6 +113,7 @@ fn migrate_dji_recording(
         &default_target,
         recording.artifact.byte_count,
         &recording.artifact.sha256,
+        &|path| ledger.relative_path_is_taken(path, Some(&recording.id)),
         trash,
         cancellation,
     )?
@@ -345,7 +349,7 @@ fn migrate_recording_to_rule(
     cancellation: &CancellationToken,
     recording: &VerifiedRecording,
 ) -> Result<Option<LayoutMigration>, CoreError> {
-    if ledger.source(&recording.source_id)?.rule_id != rule.id {
+    if recording.archive_root.is_some() || ledger.source(&recording.source_id)?.rule_id != rule.id {
         return Ok(None);
     }
     let old_relative = &recording.artifact.relative_path;
@@ -358,6 +362,7 @@ fn migrate_recording_to_rule(
         &default_target,
         recording.artifact.byte_count,
         &recording.artifact.sha256,
+        &|path| ledger.relative_path_is_taken(path, Some(&recording.id)),
         trash,
         cancellation,
     )?
@@ -386,7 +391,7 @@ fn migrate_additional_to_rule(
     cancellation: &CancellationToken,
     file: &VerifiedAdditionalFile,
 ) -> Result<Option<LayoutMigration>, CoreError> {
-    if ledger.source(&file.source_id)?.rule_id != rule.id {
+    if file.archive_root.is_some() || ledger.source(&file.source_id)?.rule_id != rule.id {
         return Ok(None);
     }
     let old_relative = &file.artifact_relative_path;
@@ -399,6 +404,7 @@ fn migrate_additional_to_rule(
         &default_target,
         file.artifact_size,
         &file.artifact_sha256,
+        &|path| ledger.relative_path_is_taken(path, Some(&file.id)),
         trash,
         cancellation,
     )?
@@ -466,12 +472,14 @@ fn legacy_rule_target(rule: &BackupRule, old_relative: &Path, additional: bool) 
     Some(archive.join(year).join(month).join(file_name))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn migrate_verified_file(
     root: &Path,
     old_relative: &Path,
     default_target: &Path,
     byte_count: u64,
     sha256: &str,
+    taken: PathTaken<'_>,
     trash: &dyn TrashAdapter,
     cancellation: &CancellationToken,
 ) -> Result<Option<PathBuf>, CoreError> {
@@ -480,7 +488,7 @@ fn migrate_verified_file(
     if old_exists && !old_matches {
         return Ok(None);
     }
-    let target_relative = choose_verified_target(root, default_target, byte_count, sha256)?;
+    let target_relative = choose_verified_target(root, default_target, byte_count, sha256, taken)?;
     let target_matches = regular_file_matches(root, &target_relative, byte_count, sha256)?;
     if !old_matches && !target_matches {
         return Ok(None);
@@ -507,17 +515,21 @@ fn choose_verified_target(
     default_relative: &Path,
     byte_count: u64,
     sha256: &str,
+    taken: PathTaken<'_>,
 ) -> Result<PathBuf, CoreError> {
-    if !path_exists(root, default_relative)?
-        || regular_file_matches(root, default_relative, byte_count, sha256)?
-    {
+    let is_free = |candidate: &Path| {
+        Ok::<_, CoreError>(
+            !taken(candidate)?
+                && (!path_exists(root, candidate)?
+                    || regular_file_matches(root, candidate, byte_count, sha256)?),
+        )
+    };
+    if is_free(default_relative)? {
         return Ok(default_relative.to_path_buf());
     }
     for prefix_length in (8..=sha256.len()).step_by(4) {
         let candidate = with_hash_suffix(default_relative, &sha256[..prefix_length])?;
-        if !path_exists(root, &candidate)?
-            || regular_file_matches(root, &candidate, byte_count, sha256)?
-        {
+        if is_free(&candidate)? {
             return Ok(candidate);
         }
     }
@@ -588,6 +600,9 @@ fn flatten_verified_recording(
     cancellation: &CancellationToken,
     recording: &VerifiedRecording,
 ) -> Result<Option<LayoutMigration>, CoreError> {
+    if recording.archive_root.is_some() {
+        return Ok(None);
+    }
     let old_relative = recording.artifact.relative_path.clone();
     let source = ledger.source(&recording.source_id)?;
     let Some(default_flat_relative) =
@@ -596,7 +611,13 @@ fn flatten_verified_recording(
         return Ok(None);
     };
     let old_path = root.join(&old_relative);
-    let target_relative = choose_flat_target(root, &default_flat_relative, recording)?;
+    let target_relative = choose_verified_target(
+        root,
+        &default_flat_relative,
+        recording.artifact.byte_count,
+        &recording.artifact.sha256,
+        &|path| ledger.relative_path_is_taken(path, Some(&recording.id)),
+    )?;
     let target_path = root.join(&target_relative);
 
     let old_exists = path_exists(root, &old_relative)?;
@@ -663,29 +684,6 @@ fn legacy_flat_relative(
         return None;
     }
     Some(PathBuf::from(year).join(date).join(file_name))
-}
-
-fn choose_flat_target(
-    root: &Path,
-    default_relative: &Path,
-    recording: &VerifiedRecording,
-) -> Result<PathBuf, CoreError> {
-    if !path_exists(root, default_relative)?
-        || regular_artifact_matches(root, default_relative, recording)?
-    {
-        return Ok(default_relative.to_path_buf());
-    }
-    for prefix_length in (8..=recording.artifact.sha256.len()).step_by(4) {
-        let candidate = with_hash_suffix(
-            default_relative,
-            &recording.artifact.sha256[..prefix_length],
-        )?;
-        if !path_exists(root, &candidate)? || regular_artifact_matches(root, &candidate, recording)?
-        {
-            return Ok(candidate);
-        }
-    }
-    Err(CoreError::DestinationUnavailable)
 }
 
 fn path_exists(root: &Path, relative: &Path) -> Result<bool, CoreError> {

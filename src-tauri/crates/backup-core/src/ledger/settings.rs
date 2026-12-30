@@ -3,7 +3,6 @@
 use rusqlite::{OptionalExtension, params};
 
 use crate::error::CoreError;
-use crate::initial_setup::DESTINATION_SETTING;
 use crate::initial_setup::INITIAL_SETUP_SETTING;
 use crate::initial_setup::InitialSetupMarker;
 use crate::preferences::BackupPreferences;
@@ -47,40 +46,6 @@ impl Ledger {
 
     pub fn initial_setup_marker(&self) -> Result<Option<InitialSetupMarker>, CoreError> {
         InitialSetupMarker::decode(self.setting(INITIAL_SETUP_SETTING)?)
-    }
-
-    pub fn persist_destination(
-        &mut self,
-        destination_json: &str,
-        require_settings_review: bool,
-        updated_at: &str,
-    ) -> Result<(), CoreError> {
-        let transaction = self.connection.transaction().map_err(CoreError::Ledger)?;
-        transaction
-            .execute(
-                r#"INSERT INTO settings(key, value_json, updated_at) VALUES (?1, ?2, ?3)
-                   ON CONFLICT(key) DO UPDATE SET
-                     value_json = excluded.value_json,
-                     updated_at = excluded.updated_at"#,
-                params![DESTINATION_SETTING, destination_json, updated_at],
-            )
-            .map_err(CoreError::Ledger)?;
-        if require_settings_review {
-            transaction
-                .execute(
-                    r#"INSERT INTO settings(key, value_json, updated_at) VALUES (?1, ?2, ?3)
-                       ON CONFLICT(key) DO UPDATE SET
-                         value_json = excluded.value_json,
-                         updated_at = excluded.updated_at"#,
-                    params![
-                        INITIAL_SETUP_SETTING,
-                        InitialSetupMarker::SettingsReviewPending.encode(),
-                        updated_at
-                    ],
-                )
-                .map_err(CoreError::Ledger)?;
-        }
-        transaction.commit().map_err(CoreError::Ledger)
     }
 
     pub fn complete_initial_setup(&mut self, updated_at: &str) -> Result<(), CoreError> {

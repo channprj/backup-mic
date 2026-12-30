@@ -11,6 +11,7 @@ mod preferences;
 mod presentation;
 mod reporting;
 mod rules;
+mod storage;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -21,6 +22,7 @@ use std::time::Instant;
 use backup_core::backup::CancellationToken;
 use backup_core::deletion::{CompleteRuleDeletionSnapshot, DeletionProposalStore};
 use backup_core::error::CoreError;
+use backup_core::initial_setup::DESTINATION_IDENTITY_SETTING;
 use backup_core::ledger::{Ledger, MAX_ACTIVITY_ENTRIES};
 use backup_core::preferences::BackupPreferences;
 use backup_core::rule::BackupRule;
@@ -37,6 +39,7 @@ use crate::dto::{
 use crate::failure_reporter::FailureReporter;
 use crate::manual_backup::ManualBackupIntent;
 use crate::platform::device_registry::MountedVolume;
+use crate::platform::macos::folder::FolderIdentity;
 use crate::rule_runtime::MatchedSource;
 
 pub use operations::OperationGuard;
@@ -51,8 +54,14 @@ pub(crate) struct RuntimeState {
     pub observed: HashMap<String, MountedVolume>,
     pub matched: HashMap<SourceId, MatchedSource>,
     pub destination: PathBuf,
+    /// What finds the folder again after a move, once it was seen.
+    pub destination_identity: Option<FolderIdentity>,
     pub destination_configured: bool,
     pub destination_generation: u64,
+    /// The folder `snapshot.folder_change` asks about.
+    pub picked_folder: Option<PathBuf>,
+    /// The folder became usable again, and the device thread has not acted on it yet.
+    pub storage_recovered: bool,
     pub rule_scan_generations: HashMap<SourceId, u64>,
     pub rule_deletions: HashMap<SourceId, RuleDeletionState>,
     pub awaiting_rule_deletion: Option<SourceId>,
@@ -112,6 +121,9 @@ impl AppState {
     ) -> Result<Self, CoreError> {
         let preferences = ledger.read_preferences()?;
         let initial_setup_marker = ledger.initial_setup_marker()?;
+        let destination_identity = ledger
+            .setting(DESTINATION_IDENTITY_SETTING)?
+            .and_then(|identity| serde_json::from_str(&identity).ok());
         let rules = ledger.backup_rules(true)?;
         let mut sources = Vec::new();
         for rule in &rules {
@@ -180,8 +192,11 @@ impl AppState {
                 observed: HashMap::new(),
                 matched: HashMap::new(),
                 destination,
+                destination_identity,
                 destination_configured,
                 destination_generation: 1,
+                picked_folder: None,
+                storage_recovered: false,
                 rule_scan_generations: HashMap::new(),
                 rule_deletions: HashMap::new(),
                 awaiting_rule_deletion: None,
@@ -230,6 +245,7 @@ mod tests {
 
     use backup_core::audit_log::{AuditDurability, AuditEvent, AuditLevel, AuditValue};
     use backup_core::initial_setup::InitialSetupMarker;
+    use backup_core::ledger::DestinationRecord;
     use backup_core::preferences::PreferenceFlag;
     use backup_core::state::{DeletionPhase, Transmitter};
     use tempfile::tempdir;
@@ -269,7 +285,12 @@ mod tests {
         let pending_path = state_directory.path().join("pending.sqlite3");
         let mut pending_ledger = Ledger::open(&pending_path).unwrap();
         pending_ledger
-            .persist_destination(r#""/tmp/Pending Backup""#, true, "2026-08-11T00:00:00Z")
+            .persist_destination(DestinationRecord {
+                path_json: r#""/tmp/Pending Backup""#,
+                identity_json: None,
+                require_settings_review: true,
+                updated_at: "2026-08-11T00:00:00Z",
+            })
             .unwrap();
         assert_eq!(
             pending_ledger.initial_setup_marker().unwrap(),

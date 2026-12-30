@@ -334,10 +334,60 @@ pub fn execute_additional_file_copy(
     })
 }
 
+/// Reads a companion and the copy it already has again, without writing to the folder the copy is
+/// in. `context.destination_root` is that folder.
+pub fn reverify_additional_file(
+    context: &BackupItemContext<'_>,
+    existing: &VerifiedAdditionalFile,
+    cancellation: &CancellationToken,
+    observer: &mut dyn FnMut(u64),
+) -> Result<VerifiedAdditionalFile, CoreError> {
+    let mut on_bytes = |bytes| {
+        cancellation.check()?;
+        observer(bytes);
+        Ok(())
+    };
+    let source = resolve_existing_regular(
+        context.source_root,
+        &existing.source_relative_path,
+        CoreError::SourceChanged,
+    )?;
+    let is_unchanged = |metadata: &fs::Metadata| {
+        Ok::<_, CoreError>(
+            metadata.len() == existing.source_size
+                && modified_nanos(metadata)? == existing.source_mtime_ns,
+        )
+    };
+    let before = fs::symlink_metadata(&source).map_err(CoreError::CopyFailed)?;
+    let digest = hash_file_checked(&source, &mut on_bytes)?;
+    let after = fs::symlink_metadata(&source).map_err(CoreError::CopyFailed)?;
+    if !is_unchanged(&before)? || !is_unchanged(&after)? || digest.sha256 != existing.source_sha256
+    {
+        return Err(CoreError::SourceChanged);
+    }
+    let copy = resolve_existing_regular(
+        context.destination_root,
+        &existing.artifact_relative_path,
+        CoreError::DestinationUnavailable,
+    )?;
+    if hash_file_checked(&copy, &mut on_bytes)? != digest {
+        return Err(CoreError::DestinationUnavailable);
+    }
+    Ok(VerifiedAdditionalFile {
+        backup_run_id: context.backup_run_id.to_owned(),
+        ..existing.clone()
+    })
+}
+
 pub fn cleanup_owned_partials(destination_root: &Path) -> Result<usize, CoreError> {
     let mut removed = 0_usize;
     cleanup_directory(destination_root, &mut removed)?;
     Ok(removed)
+}
+
+/// The space the free-space reserve is checked against.
+pub fn available_space(folder: &Path) -> Result<u64, CoreError> {
+    fs2::available_space(folder).map_err(|_| CoreError::DestinationUnavailable)
 }
 
 pub fn ensure_capacity(
@@ -345,9 +395,11 @@ pub fn ensure_capacity(
     required_copy_bytes: u64,
     reserve_bytes: u64,
 ) -> Result<(), CoreError> {
-    let available =
-        fs2::available_space(destination_root).map_err(|_| CoreError::DestinationUnavailable)?;
-    if !crate::destination::capacity_is_sufficient(available, required_copy_bytes, reserve_bytes) {
+    if !crate::destination::capacity_is_sufficient(
+        available_space(destination_root)?,
+        required_copy_bytes,
+        reserve_bytes,
+    ) {
         return Err(CoreError::InsufficientCapacity);
     }
     Ok(())
@@ -368,7 +420,6 @@ fn copy_and_verify(
     let parent = destination_path
         .parent()
         .ok_or(CoreError::DestinationUnavailable)?;
-    fs::create_dir_all(parent).map_err(CoreError::CopyFailed)?;
     let mut partial = create_owned_partial(parent)?;
     let mut hasher = Sha256::new();
     let mut copied = 0_u64;

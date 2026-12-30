@@ -6,7 +6,7 @@ use std::time::Instant;
 use backup_core::artifact::OutputFormat;
 use backup_core::backup::{
     BackupItemContext, CopyFaultPoint, CopyFaults, execute_additional_file_copy,
-    prepare_backup_item_observed,
+    prepare_backup_item_observed, reverify_additional_file,
 };
 use backup_core::batch::{BatchItemKey, BatchPhase, M4A_PROFILE_ID};
 use backup_core::clock::Clock;
@@ -14,7 +14,7 @@ use backup_core::deletion::{
     AdditionalDeletionCandidate, CompleteRuleDeletionSnapshot, DeletionCandidate,
     RuleSessionDeletionCandidate, TrashAdapter,
 };
-use backup_core::destination::DestinationDisposition;
+use backup_core::destination::{ArchivedCopy, DestinationDisposition};
 use backup_core::error::CoreError;
 use backup_core::rule_scanner::SelectedFileKind;
 use backup_core::source::SourceId;
@@ -33,7 +33,7 @@ use super::pipeline::{
     CompletedRuleDeletionEvidence, ScopedCopyFaults, SourceCopyFaults, SourceRunOutcome,
     revalidate_run_context, settle_source_failure, source_failure_is_process_wide,
 };
-use super::planning::PreparedSource;
+use super::planning::{PreparedSource, find_convertible_wav};
 use super::progress::RunProgress;
 use super::run_log::SourceRunLog;
 use super::shared::resolve_live_source;
@@ -54,7 +54,8 @@ pub(super) fn process_prepared_source(
 ) -> Result<SourceRunOutcome, CoreError> {
     if source.authority.source.id != source.source_id
         || source.authority.source.rule_id != source.rule.id
-        || source.scan.files.len() != source.recording_plans.len() + source.companion_plans.len()
+        || source.scan.files.len()
+            != source.recording_plans.len() + source.companion_plans.len() + source.away_files
     {
         return Err(CoreError::IdentityMismatch);
     }
@@ -86,7 +87,7 @@ pub(super) fn process_prepared_source(
     let copy_files = source
         .companion_plans
         .iter()
-        .filter(|plan| plan.disposition == DestinationDisposition::Copy)
+        .filter(|prepared| prepared.plan.disposition == DestinationDisposition::Copy)
         .count()
         + source
             .recording_plans
@@ -107,7 +108,8 @@ pub(super) fn process_prepared_source(
     };
     let mut progress = source.planned.clone();
 
-    for (index, plan) in source.companion_plans.iter().enumerate() {
+    for (index, prepared) in source.companion_plans.iter().enumerate() {
+        let plan = &prepared.plan;
         run_progress.begin_item(index);
         let copies = plan.disposition == DestinationDisposition::Copy;
         log.at(
@@ -130,26 +132,40 @@ pub(super) fn process_prepared_source(
         if let Err(error) = scoped_faults
             .check(CopyFaultPoint::SourceOpen)
             .and_then(|()| {
-                execute_additional_file_copy(
-                    &BackupItemContext {
-                        source_root: &source.source_root,
-                        destination_root: destination,
-                        source_id: &source.source_id,
-                        backup_run_id: &run_id,
-                        verified_at: &clock::now_string(),
-                    },
-                    &plan.source,
-                    &plan.relative_destination,
-                    cancellation,
-                    &mut |bytes, stage| {
-                        if copies && stage == CurrentStage::Copy {
-                            progress.record_copy(bytes);
-                        } else {
+                let verified_at = clock::now_string();
+                let context = BackupItemContext {
+                    source_root: &source.source_root,
+                    destination_root: prepared
+                        .existing
+                        .as_ref()
+                        .and_then(|existing| existing.archive_root.as_deref())
+                        .unwrap_or(destination),
+                    source_id: &source.source_id,
+                    backup_run_id: &run_id,
+                    verified_at: &verified_at,
+                };
+                match &prepared.existing {
+                    Some(existing) => {
+                        reverify_additional_file(&context, existing, cancellation, &mut |bytes| {
                             progress.record_verification(bytes);
-                        }
-                        run_progress.observe(&progress, stage);
-                    },
-                )
+                            run_progress.observe(&progress, CurrentStage::Sha256Verification);
+                        })
+                    }
+                    None => execute_additional_file_copy(
+                        &context,
+                        &plan.source,
+                        &plan.relative_destination,
+                        cancellation,
+                        &mut |bytes, stage| {
+                            if copies && stage == CurrentStage::Copy {
+                                progress.record_copy(bytes);
+                            } else {
+                                progress.record_verification(bytes);
+                            }
+                            run_progress.observe(&progress, stage);
+                        },
+                    ),
+                }
                 .and_then(|file| {
                     if plan
                         .source_sha256
@@ -158,7 +174,12 @@ pub(super) fn process_prepared_source(
                     {
                         return Err(CoreError::HashMismatch);
                     }
-                    state.ledger.lock().commit_verified_additional_file(&file)?;
+                    let mut ledger = state.ledger.lock();
+                    if prepared.replaces_row {
+                        ledger.replace_verified_additional_file_from_fresh_copy(&file)?;
+                    } else {
+                        ledger.commit_verified_additional_file(&file)?;
+                    }
                     Ok(())
                 })
             })
@@ -204,6 +225,11 @@ pub(super) fn process_prepared_source(
         ) {
             return finish_source_failure(state, clock, &log, source, run_id, error);
         }
+        let archive_root = prepared
+            .existing
+            .as_ref()
+            .and_then(|existing| existing.archive_root.as_deref());
+        let copy_root = archive_root.unwrap_or(destination);
         let verified = if prepared.plan.disposition == DestinationDisposition::Reuse
             && prepared
                 .existing
@@ -215,7 +241,7 @@ pub(super) fn process_prepared_source(
                 resolve_live_source(&source.source_root, &prepared.plan.source.relative_path)
                     .and_then(|source_path| {
                         verify_published_artifact_observed(
-                            destination,
+                            copy_root,
                             &source_path,
                             &existing,
                             audio_tools,
@@ -241,7 +267,7 @@ pub(super) fn process_prepared_source(
             prepare_backup_item_observed(
                 &BackupItemContext {
                     source_root: &source.source_root,
-                    destination_root: destination,
+                    destination_root: copy_root,
                     source_id: &source.source_id,
                     backup_run_id: &run_id,
                     verified_at: &clock::now_string(),
@@ -253,7 +279,8 @@ pub(super) fn process_prepared_source(
                 &mut |progress, stage| run_progress.observe(progress, stage),
             )
             .and_then(|mut recording| {
-                recording.id = if prepared.replace_existing_m4a {
+                recording.archive_root = archive_root.map(std::path::Path::to_path_buf);
+                recording.id = if prepared.replaces_row {
                     state
                         .ledger
                         .lock()
@@ -338,7 +365,19 @@ pub(super) fn process_prepared_source(
                 return finish_source_failure(state, clock, &log, source, run_id, error);
             }
             log.at("conversion", Some(&recording.artifact.relative_path));
-            match prove_header_only_wav(destination, &recording, audio_tools) {
+            // A WAV that is gone or away is not this run's: every file of the run was just read.
+            let root = match find_convertible_wav(
+                destination,
+                &recording,
+                state.free_space_reserve_bytes(),
+            ) {
+                Ok(ArchivedCopy::Present(root)) => root,
+                Ok(ArchivedCopy::Missing | ArchivedCopy::Away) => continue,
+                Err(error) => {
+                    return finish_source_failure(state, clock, &log, source, run_id, error);
+                }
+            };
+            match prove_header_only_wav(&root, &recording, audio_tools) {
                 Ok(true) => {
                     // Bound first: the guard in an `if let` scrutinee lives through the body,
                     // and finish_source_failure locks the ledger again.
@@ -347,7 +386,7 @@ pub(super) fn process_prepared_source(
                         return finish_source_failure(state, clock, &log, source, run_id, error);
                     }
                 }
-                Ok(false) => convertible.push(recording),
+                Ok(false) => convertible.push((root, recording)),
                 Err(error) => {
                     return finish_source_failure(state, clock, &log, source, run_id, error);
                 }
@@ -358,13 +397,13 @@ pub(super) fn process_prepared_source(
         } else {
             let ids = convertible
                 .iter()
-                .map(|recording| recording.id.clone())
+                .map(|(_, recording)| recording.id.clone())
                 .collect::<Vec<_>>();
             state
                 .ledger
                 .lock()
                 .begin_conversion_cohort(&run_id, &ids, M4A_PROFILE_ID)?;
-            for (index, mut recording) in convertible.into_iter().enumerate() {
+            for (index, (root, mut recording)) in convertible.into_iter().enumerate() {
                 run_progress.begin_item(index);
                 run_progress.observe(&progress, CurrentStage::Conversion);
                 recording.backup_run_id.clone_from(&run_id);
@@ -372,8 +411,14 @@ pub(super) fn process_prepared_source(
                 log.at("conversion", Some(&recording.artifact.relative_path));
                 let item_started = Instant::now();
                 let prepared = match prepare_m4a(
-                    destination,
+                    &root,
                     &recording,
+                    &|path| {
+                        state
+                            .ledger
+                            .lock()
+                            .relative_path_is_taken(path, Some(&recording.id))
+                    },
                     audio_tools,
                     cancellation,
                     &mut |stage| run_progress.observe(&progress, stage),
@@ -562,6 +607,7 @@ pub(super) fn build_rule_deletion_evidence(
                     destination_relative_path: recording.artifact.relative_path,
                     destination_size: recording.artifact.byte_count,
                     destination_sha256: recording.artifact.sha256,
+                    archive_root: recording.archive_root,
                 },
             )
         })
@@ -580,6 +626,7 @@ pub(super) fn build_rule_deletion_evidence(
                     destination_relative_path: file.artifact_relative_path,
                     destination_size: file.artifact_size,
                     destination_sha256: file.artifact_sha256,
+                    archive_root: file.archive_root,
                 },
             )
         })

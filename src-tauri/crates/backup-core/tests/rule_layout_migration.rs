@@ -211,6 +211,58 @@ fn verified_wav_and_m4a_move_under_the_dji_rule_without_losing_evidence() {
 }
 
 #[test]
+fn a_recording_in_another_folder_stays_there_and_keeps_its_name() {
+    let destination = tempdir().unwrap();
+    let earlier = tempdir().unwrap();
+    let trash_directory = tempdir().unwrap();
+    let trash = RecordingTrash::new(trash_directory.path().to_path_buf());
+    let (mut ledger, source_id) = setup_ledger(destination.path());
+    let target = Path::new("DJI Mic Mini 2S/2026/08/260810-T01_interview.wav");
+    let old = Path::new("2026/08/260810-T01_interview.wav");
+    let old_elsewhere = Path::new("2026/08/260811-T01_interview.wav");
+    for (id, source, relative, bytes, root) in [
+        ("named", "one.wav", target, b"first", Some(earlier.path())),
+        (
+            "old",
+            "two.wav",
+            old_elsewhere,
+            b"other",
+            Some(earlier.path()),
+        ),
+        ("current", "three.wav", old, b"third", None),
+    ] {
+        let artifact = write_artifact(root.unwrap_or(destination.path()), relative, bytes);
+        let mut row = recording(id, &source_id, source, artifact);
+        row.archive_root = root.map(Path::to_path_buf);
+        ledger.commit_verified_recording(&row).unwrap();
+    }
+    let rule = ledger.dji_rule().unwrap();
+
+    let migrated = migrate_legacy_rule_layout(
+        destination.path(),
+        &mut ledger,
+        &rule,
+        &trash,
+        &CancellationToken::default(),
+    )
+    .unwrap();
+
+    assert_eq!(migrated.len(), 1);
+    let digest = hash_file(&destination.path().join(&migrated[0].to))
+        .unwrap()
+        .sha256;
+    assert_eq!(
+        migrated[0].to,
+        PathBuf::from(format!(
+            "DJI Mic Mini 2S/2026/08/260810-T01_interview-{}.wav",
+            &digest[..8]
+        ))
+    );
+    assert!(earlier.path().join(target).exists());
+    assert!(earlier.path().join(old_elsewhere).exists());
+}
+
+#[test]
 fn extras_collisions_repairs_and_mismatches_are_safe_and_idempotent() {
     let destination = tempdir().unwrap();
     let trash_directory = tempdir().unwrap();

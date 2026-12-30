@@ -172,6 +172,7 @@ fn moves_a_whole_session_to_recoverable_trash_on_an_isolated_fat32_volume() {
             destination_relative_path: destination_relative.clone(),
             destination_size: destination_digest.size,
             destination_sha256: destination_digest.sha256.clone(),
+            archive_root: None,
         };
         ledger
             .commit_verified_recording(&VerifiedRecording {
@@ -229,6 +230,7 @@ fn moves_a_whole_session_to_recoverable_trash_on_an_isolated_fat32_volume() {
             destination_relative_path: artifact_relative.clone(),
             destination_size: artifact_digest.size,
             destination_sha256: artifact_digest.sha256.clone(),
+            archive_root: None,
         };
         ledger
             .commit_verified_additional_file(&VerifiedAdditionalFile {

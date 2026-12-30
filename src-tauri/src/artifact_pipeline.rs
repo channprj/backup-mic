@@ -13,6 +13,7 @@ use backup_core::{
     },
     backup::CancellationToken,
     deletion::TrashAdapter,
+    destination::{ArchivedCopy, PathTaken, find_archived_copy},
     error::CoreError,
     filesystem::{is_safe_relative_path, modified_nanos},
     hash::{hash_file, hash_file_checked, hold_uncached},
@@ -45,7 +46,8 @@ pub struct SupersededWavRetirementReport {
     pub already_absent: u64,
 }
 
-/// Moves each WAV its verified M4A replaced to the Trash.
+/// Moves each WAV its verified M4A replaced to the Trash. One whose M4A is gone, or which is in an
+/// earlier backup folder that cannot be read now, waits.
 ///
 /// The ledger is locked only around its own calls. Hashing a whole recording under the lock would
 /// hang every settings command that needs the ledger.
@@ -58,8 +60,6 @@ pub fn retire_superseded_wavs_for_source(
     cancellation: &CancellationToken,
 ) -> Result<SupersededWavRetirementReport, CoreError> {
     cancellation.check()?;
-    let canonical_root =
-        fs::canonicalize(destination_root).map_err(|_| CoreError::DestinationUnavailable)?;
     let pending = ledger
         .lock()
         .pending_superseded_wavs()?
@@ -70,7 +70,10 @@ pub fn retire_superseded_wavs_for_source(
     for evidence in &pending {
         if evidence_by_path
             .insert(
-                evidence.relative_path.clone(),
+                (
+                    evidence.archive_root.clone(),
+                    evidence.relative_path.clone(),
+                ),
                 (evidence.byte_count, evidence.sha256.clone()),
             )
             .is_some_and(|previous| previous != (evidence.byte_count, evidence.sha256.clone()))
@@ -85,6 +88,20 @@ pub fn retire_superseded_wavs_for_source(
     };
     for evidence in pending {
         cancellation.check()?;
+        let recording = ledger
+            .lock()
+            .verified_recording(&evidence.recording_id)?
+            .ok_or(CoreError::LedgerCorrupt)?;
+        let ArchivedCopy::Present(root) = find_archived_copy(
+            destination_root,
+            evidence.archive_root.as_deref(),
+            &recording.artifact.relative_path,
+        )?
+        else {
+            continue;
+        };
+        let canonical_root =
+            fs::canonicalize(root).map_err(|_| CoreError::DestinationUnavailable)?;
         let wav_path = canonical_root.join(&evidence.relative_path);
         let metadata = match fs::symlink_metadata(&wav_path) {
             Ok(metadata) => metadata,
@@ -97,10 +114,6 @@ pub fn retire_superseded_wavs_for_source(
             }
             Err(error) => return Err(CoreError::CopyFailed(error)),
         };
-        let recording = ledger
-            .lock()
-            .verified_recording(&evidence.recording_id)?
-            .ok_or(CoreError::LedgerCorrupt)?;
         if recording.source_id != *source_id
             || recording.artifact.format != OutputFormat::M4a
             || recording.conversion_status != ConversionStatus::Complete
@@ -208,7 +221,14 @@ pub fn publish_m4a(
     cancellation: &CancellationToken,
     observer: &mut dyn FnMut(CurrentStage),
 ) -> Result<M4aPublishResult, CoreError> {
-    let prepared = prepare_m4a(destination_root, wav, tools, cancellation, observer)?;
+    let prepared = prepare_m4a(
+        destination_root,
+        wav,
+        &|path| ledger.relative_path_is_taken(path, Some(&wav.id)),
+        tools,
+        cancellation,
+        observer,
+    )?;
     ledger.replace_verified_artifact_with_superseded_wav(
         &prepared.recording,
         &prepared.superseded_wav_relative_path,
@@ -250,9 +270,11 @@ pub fn prove_header_only_wav(
     Ok(true)
 }
 
+/// Converts a WAV beside it. `destination_root` is the folder the WAV is in.
 pub fn prepare_m4a(
     destination_root: &Path,
     wav: &VerifiedRecording,
+    taken: PathTaken<'_>,
     tools: &dyn AudioTools,
     cancellation: &CancellationToken,
     observer: &mut dyn FnMut(CurrentStage),
@@ -277,27 +299,29 @@ pub fn prepare_m4a(
     }
     let source_audio = tools.inspect(&wav_path)?;
     let default_relative = wav.artifact.relative_path.with_extension("m4a");
-    if let Some(recovered) = recover_finalized_m4a(
-        &canonical_root,
-        &default_relative,
-        wav,
-        &source_audio,
-        tools,
-        cancellation,
-        observer,
-    )? {
+    if !taken(&default_relative)?
+        && let Some(recovered) = recover_finalized_m4a(
+            &canonical_root,
+            &default_relative,
+            wav,
+            &source_audio,
+            tools,
+            cancellation,
+            observer,
+        )?
+    {
         return Ok(recovered);
     }
     let final_relative = choose_m4a_relative(
         &canonical_root,
         &wav.artifact.relative_path,
         &wav.source_sha256,
+        taken,
     )?;
     let final_path = canonical_root.join(&final_relative);
     let parent = final_path
         .parent()
         .ok_or(CoreError::DestinationUnavailable)?;
-    fs::create_dir_all(parent).map_err(CoreError::CopyFailed)?;
     let stem = final_path
         .file_stem()
         .and_then(|value| value.to_str())
@@ -626,9 +650,13 @@ fn choose_m4a_relative(
     destination_root: &Path,
     wav_relative: &Path,
     source_sha256: &str,
+    taken: PathTaken<'_>,
 ) -> Result<PathBuf, CoreError> {
+    let is_free = |candidate: &Path| {
+        Ok::<_, CoreError>(!taken(candidate)? && !destination_root.join(candidate).exists())
+    };
     let default = wav_relative.with_extension("m4a");
-    if !destination_root.join(&default).exists() {
+    if is_free(&default)? {
         return Ok(default);
     }
     let parent = default.parent().ok_or(CoreError::InvalidRequest)?;
@@ -638,7 +666,7 @@ fn choose_m4a_relative(
         .ok_or(CoreError::InvalidRequest)?;
     for prefix_length in (8..=source_sha256.len()).step_by(4) {
         let candidate = parent.join(format!("{stem}-{}.m4a", &source_sha256[..prefix_length]));
-        if !destination_root.join(&candidate).exists() {
+        if is_free(&candidate)? {
             return Ok(candidate);
         }
     }

@@ -108,6 +108,30 @@ pub fn run_matched_sources_observed(
     cancellation: &backup_core::backup::CancellationToken,
     observer: &mut dyn FnMut(&AppSnapshotDto),
 ) -> Result<Vec<SourceRunOutcome>, CoreError> {
+    run_matched_sources(
+        state,
+        matched_sources,
+        audio_tools,
+        source_faults,
+        destination_trash,
+        clock,
+        cancellation,
+        observer,
+    )
+    .map_err(|error| state.explain_with_destination(error))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_matched_sources(
+    state: &AppState,
+    matched_sources: &[MatchedSource],
+    audio_tools: &dyn AudioTools,
+    source_faults: &dyn SourceCopyFaults,
+    destination_trash: &dyn TrashAdapter,
+    clock: &dyn Clock,
+    cancellation: &backup_core::backup::CancellationToken,
+    observer: &mut dyn FnMut(&AppSnapshotDto),
+) -> Result<Vec<SourceRunOutcome>, CoreError> {
     let (destination, destination_generation) = state.backup_destination_snapshot();
     {
         let mut runtime = state.runtime.lock();
@@ -116,7 +140,7 @@ pub fn run_matched_sources_observed(
         }
         runtime.awaiting_rule_deletion = None;
     }
-    std::fs::create_dir_all(&destination).map_err(CoreError::CopyFailed)?;
+    state.check_destination()?;
     cleanup_owned_partials(&destination)?;
     let migrations = {
         let mut ledger = state.ledger.lock();
@@ -362,14 +386,15 @@ pub fn overall_backup_phase(outcomes: &[SourceRunOutcome]) -> BackupPhase {
 }
 
 pub(super) fn source_failure_is_process_wide(error: &CoreError) -> bool {
-    matches!(
-        error,
-        CoreError::DestinationUnavailable
-            | CoreError::LedgerCorrupt
-            | CoreError::Ledger(_)
-            | CoreError::LedgerIo(_)
-            | CoreError::Cancelled
-    )
+    error.is_unusable_destination()
+        || matches!(
+            error,
+            CoreError::DestinationUnavailable
+                | CoreError::LedgerCorrupt
+                | CoreError::Ledger(_)
+                | CoreError::LedgerIo(_)
+                | CoreError::Cancelled
+        )
 }
 
 /// How long a source I/O failure waits for Disk Arbitration to report that the recorder left.
@@ -394,7 +419,10 @@ pub(super) fn settle_source_failure(
             clock.sleep(DEVICE_REMOVAL_GRACE_STEP);
         }
     }
-    classify_source_failure(source_authority_is_available(state, authority), error)
+    match classify_source_failure(source_authority_is_available(state, authority), error) {
+        CoreError::DeviceRemoved => CoreError::DeviceRemoved,
+        error => state.explain_with_destination(error),
+    }
 }
 
 pub(super) fn classify_source_failure(authority_is_current: bool, error: CoreError) -> CoreError {
@@ -424,7 +452,7 @@ pub(super) fn revalidate_run_context(
     if !state.source_authority_is_current(authority) {
         return Err(CoreError::DeviceRemoved);
     }
-    Ok(())
+    state.check_destination()
 }
 
 #[cfg(test)]
