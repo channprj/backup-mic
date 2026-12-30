@@ -115,6 +115,16 @@ impl AppState {
         self.operation_active.load(Ordering::SeqCst)
     }
 
+    pub(crate) fn started_backups(&self) -> u64 {
+        self.started_backups.load(Ordering::SeqCst)
+    }
+
+    /// Call it before the backup reads which recorders are connected: whatever is asked for later
+    /// gets a backup of its own.
+    pub(crate) fn count_started_backup(&self) {
+        self.started_backups.fetch_add(1, Ordering::SeqCst);
+    }
+
     /// Whether a backup or trash run is in progress, which quitting would cancel.
     pub fn work_is_active(&self) -> bool {
         self.work_active.load(Ordering::SeqCst)

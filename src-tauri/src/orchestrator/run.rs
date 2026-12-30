@@ -25,6 +25,7 @@ use crate::manual_backup::ManualBackupClaim;
 use crate::platform::macos::audio::AppleAudioTools;
 use crate::platform::macos::priority::{Priority, run_at};
 use crate::platform::macos::trash::MacTrash;
+use crate::transcription::backup_folder_changed;
 
 use super::pipeline::{NoSourceCopyFaults, overall_backup_phase, run_matched_sources_observed};
 use super::run_log::{append_trail, run_complete_fields, run_started_fields};
@@ -108,6 +109,14 @@ pub(crate) fn start_backup(
             Some(claim)
         }
     };
+    // When the folder has just come back, this is the backup that its return would start.
+    if !state.storage_is_usable() {
+        state.refresh_storage(&app);
+    }
+    if state.take_storage_recovery() {
+        backup_folder_changed(&app);
+    }
+    state.count_started_backup();
     state
         .proposals
         .lock()

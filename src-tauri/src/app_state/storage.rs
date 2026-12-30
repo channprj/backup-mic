@@ -197,7 +197,13 @@ impl AppState {
                 followed,
             };
         }
-        runtime.storage_recovered |= result.is_ok() && previous.is_some() && !was_usable;
+        // A look that ran at the same time may have found the folder already.
+        runtime.storage_recovered |= result.is_ok()
+            && runtime
+                .snapshot
+                .storage
+                .as_ref()
+                .is_some_and(|storage| storage.status != StorageStatusDto::Available);
         let changed = followed
             || previous
                 .as_ref()

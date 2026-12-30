@@ -34,18 +34,25 @@ pub struct DeviceOrchestrator {
 struct BackupIntent {
     trigger: Option<BackupTrigger>,
     waits_for_storage: bool,
+    /// How many backups had started when it was last asked for.
+    asked_after: u64,
 }
 
 impl BackupIntent {
     /// The first reason stays the one the run is logged with.
-    fn request(&mut self, trigger: BackupTrigger) {
+    fn request(&mut self, state: &AppState, trigger: BackupTrigger) {
         self.trigger.get_or_insert(trigger);
+        self.asked_after = state.started_backups();
     }
 
     /// What to start now. A start the backup folder refused is not tried again until the folder
     /// can be used, so the failure is reported once. While automatic backup is off only the user's
-    /// own request starts; what else waits is kept for when it is on again.
-    fn due(&self, state: &AppState, is_manual: bool) -> Option<BackupTrigger> {
+    /// own request starts; what else waits is kept for when it is on again. A backup that started
+    /// after the last request has covered it.
+    fn due(&mut self, state: &AppState, is_manual: bool) -> Option<BackupTrigger> {
+        if self.asked_after != state.started_backups() {
+            *self = Self::default();
+        }
         let trigger = self
             .trigger
             .filter(|_| !self.waits_for_storage || state.storage_is_usable())?;
@@ -99,7 +106,7 @@ impl DeviceOrchestrator {
                             storage_due = Instant::now();
                             for lifecycle in registry.apply(event) {
                                 if state.handle_lifecycle(&app, lifecycle).is_some() {
-                                    intent.request(BackupTrigger::DeviceDetected);
+                                    intent.request(&state, BackupTrigger::DeviceDetected);
                                 }
                             }
                         }
@@ -126,7 +133,7 @@ impl DeviceOrchestrator {
                     if state.take_storage_recovery() {
                         backup_folder_changed(&app);
                         if state.automatic_backup_enabled() {
-                            intent.request(BackupTrigger::DestinationAvailable);
+                            intent.request(&state, BackupTrigger::DestinationAvailable);
                         }
                     }
                     scheduler.set_interval(state.rescan_interval(), now);
@@ -174,7 +181,7 @@ impl DeviceOrchestrator {
                                     ),
                                     RescanDecision::RequestBackup | RescanDecision::KeepPending
                                 ) {
-                                    intent.request(BackupTrigger::SourceChanged);
+                                    intent.request(&state, BackupTrigger::SourceChanged);
                                 }
                             }
                             Err(error) => {
@@ -195,7 +202,7 @@ impl DeviceOrchestrator {
                         .keys()
                         .any(|source_id| state.manual_backup_should_start_for(source_id));
                     if is_manual {
-                        intent.request(BackupTrigger::Manual);
+                        intent.request(&state, BackupTrigger::Manual);
                     }
                     if matched_sources.is_empty() {
                         intent = BackupIntent::default();
@@ -300,8 +307,8 @@ mod tests {
         let fixture = Fixture::new();
         let mut intent = BackupIntent::default();
         assert_eq!(intent.due(&fixture.state, false), None);
-        intent.request(BackupTrigger::DeviceDetected);
-        intent.request(BackupTrigger::DestinationAvailable);
+        intent.request(&fixture.state, BackupTrigger::DeviceDetected);
+        intent.request(&fixture.state, BackupTrigger::DestinationAvailable);
         fixture.storage_is(StorageStatusDto::VolumeMissing);
         let first = Some(BackupTrigger::DeviceDetected);
         assert_eq!(intent.due(&fixture.state, false), first);
@@ -322,7 +329,7 @@ mod tests {
         let fixture = Fixture::new();
         for refused in [CoreError::DestinationVolumeMissing, CoreError::Busy] {
             let mut intent = BackupIntent::default();
-            intent.request(BackupTrigger::DeviceDetected);
+            intent.request(&fixture.state, BackupTrigger::DeviceDetected);
             intent.settle(&Err(refused));
 
             fixture.switch_automatic_backup(false);
@@ -340,10 +347,51 @@ mod tests {
     }
 
     #[test]
+    fn a_backup_that_started_since_takes_the_place_of_the_waiting_one() {
+        let fixture = Fixture::new();
+        let state = &fixture.state;
+        let mut intent = BackupIntent::default();
+        intent.request(state, BackupTrigger::DeviceDetected);
+        intent.settle(&Err(CoreError::DestinationVolumeMissing));
+
+        // Choosing the folder again starts a backup itself.
+        let run = state.begin_operation().unwrap();
+        state.count_started_backup();
+        assert_eq!(intent.due(state, false), None);
+        drop(run);
+        assert_eq!(intent.due(state, false), None);
+
+        // What is new since that backup started still gets its own.
+        intent.request(state, BackupTrigger::DeviceDetected);
+        state.count_started_backup();
+        intent.request(state, BackupTrigger::SourceChanged);
+        intent.settle(&Err(CoreError::Busy));
+        assert_eq!(
+            intent.due(state, false),
+            Some(BackupTrigger::DeviceDetected)
+        );
+    }
+
+    #[test]
+    fn other_work_does_not_take_the_place_of_a_waiting_backup() {
+        let fixture = Fixture::new();
+        let state = &fixture.state;
+        let mut intent = BackupIntent::default();
+        intent.request(state, BackupTrigger::DestinationAvailable);
+        let trash = state.begin_operation().unwrap();
+        intent.settle(&Err(CoreError::Busy));
+        drop(trash);
+        assert_eq!(
+            intent.due(state, false),
+            Some(BackupTrigger::DestinationAvailable)
+        );
+    }
+
+    #[test]
     fn a_backup_that_cannot_start_for_another_reason_is_reported_and_dropped() {
         let fixture = Fixture::new();
         let mut intent = BackupIntent::default();
-        intent.request(BackupTrigger::SourceChanged);
+        intent.request(&fixture.state, BackupTrigger::SourceChanged);
         assert!(intent.settle(&Err(CoreError::InvalidRequest)));
         assert_eq!(intent.due(&fixture.state, false), None);
     }

@@ -16,7 +16,7 @@ mod storage;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::time::Instant;
 
 use backup_core::backup::CancellationToken;
@@ -87,6 +87,7 @@ pub struct AppState {
     pub(super) operation_reserved: Arc<AtomicBool>,
     /// Set while a backup or trash run holds the slot; a destination change does not count.
     pub(super) work_active: Arc<AtomicBool>,
+    pub(super) started_backups: Arc<AtomicU64>,
     /// Set once the app starts quitting; no operation is admitted after it.
     pub(super) closing: Arc<AtomicBool>,
     pub(super) cancellation: Arc<Mutex<CancellationToken>>,
@@ -208,6 +209,7 @@ impl AppState {
             operation_active: Arc::new(AtomicBool::new(false)),
             operation_reserved: Arc::new(AtomicBool::new(false)),
             work_active: Arc::new(AtomicBool::new(false)),
+            started_backups: Arc::new(AtomicU64::new(0)),
             closing: Arc::new(AtomicBool::new(false)),
             cancellation: Arc::new(Mutex::new(CancellationToken::default())),
             manual_backup: Arc::new(ManualBackupIntent::default()),
