@@ -383,17 +383,14 @@ pub(super) fn process_prepared_source(
             state.ledger.lock().commit_m4a_barrier(&run_id)?;
         }
         log.at("wav_retirement", None);
-        let retirement = {
-            let mut ledger = state.ledger.lock();
-            retire_superseded_wavs_for_source(
-                destination,
-                &mut ledger,
-                &source.source_id,
-                audio_tools,
-                destination_trash,
-                cancellation,
-            )
-        };
+        let retirement = retire_superseded_wavs_for_source(
+            destination,
+            &state.ledger,
+            &source.source_id,
+            audio_tools,
+            destination_trash,
+            cancellation,
+        );
         if let Err(error) = retirement {
             return finish_source_failure(state, clock, &log, source, run_id, error);
         }

@@ -18,6 +18,7 @@ use backup_mic_lib::{
     },
     platform::macos::audio::AudioTools,
 };
+use parking_lot::Mutex;
 use tempfile::tempdir;
 
 struct FakeTrash {
@@ -81,6 +82,43 @@ impl AudioTools for FakeAudioTools {
         _cancellation: &CancellationToken,
     ) -> Result<(), backup_core::error::CoreError> {
         fs::write(output, b"m4a!").map_err(backup_core::error::CoreError::CopyFailed)
+    }
+}
+
+/// Stands in for a settings command that needs the ledger while a recording is being checked, and
+/// rewrites the WAV at the last moment another check would miss it.
+struct ContendingAdapters<'a> {
+    ledger: &'a Mutex<Ledger>,
+    rewrite_wav: bool,
+    trash: FakeTrash,
+}
+
+impl AudioTools for ContendingAdapters<'_> {
+    fn inspect(&self, path: &Path) -> Result<AudioDescription, backup_core::error::CoreError> {
+        assert!(self.ledger.try_lock().is_some());
+        if self.rewrite_wav && path.extension().is_some_and(|extension| extension == "wav") {
+            fs::write(path, b"WAV?").unwrap();
+        }
+        FakeAudioTools {
+            wrong_channels: false,
+        }
+        .inspect(path)
+    }
+
+    fn convert_aac_lc_128k(
+        &self,
+        _input: &Path,
+        _output: &Path,
+        _cancellation: &CancellationToken,
+    ) -> Result<(), backup_core::error::CoreError> {
+        unreachable!("retirement converts nothing")
+    }
+}
+
+impl TrashAdapter for ContendingAdapters<'_> {
+    fn move_to_trash(&self, absolute_path: &Path) -> Result<(), backup_core::error::CoreError> {
+        assert!(self.ledger.try_lock().is_some());
+        self.trash.move_to_trash(absolute_path)
     }
 }
 
@@ -252,12 +290,12 @@ fn verified_m4a_moves_the_superseded_backup_wav_to_trash() {
     let destination = tempdir().unwrap();
     let trash = tempdir().unwrap();
     let state = tempdir().unwrap();
-    let mut ledger = Ledger::open(state.path().join("ledger.sqlite3")).unwrap();
-    let wav = wav_recording(destination.path(), &mut ledger);
+    let ledger = Mutex::new(Ledger::open(state.path().join("ledger.sqlite3")).unwrap());
+    let wav = wav_recording(destination.path(), &mut ledger.lock());
     let result = publish_m4a(
         destination.path(),
         &wav,
-        &mut ledger,
+        &mut ledger.lock(),
         &FakeAudioTools {
             wrong_channels: false,
         },
@@ -268,7 +306,7 @@ fn verified_m4a_moves_the_superseded_backup_wav_to_trash() {
 
     let report = retire_superseded_wavs_for_source(
         destination.path(),
-        &mut ledger,
+        &ledger,
         &wav.source_id,
         &FakeAudioTools {
             wrong_channels: false,
@@ -295,7 +333,7 @@ fn verified_m4a_moves_the_superseded_backup_wav_to_trash() {
             .join(&result.recording.artifact.relative_path)
             .is_file()
     );
-    assert!(ledger.pending_superseded_wavs().unwrap().is_empty());
+    assert!(ledger.lock().pending_superseded_wavs().unwrap().is_empty());
 }
 
 #[test]
@@ -303,12 +341,12 @@ fn changed_backup_wav_is_never_moved_to_trash() {
     let destination = tempdir().unwrap();
     let trash = tempdir().unwrap();
     let state = tempdir().unwrap();
-    let mut ledger = Ledger::open(state.path().join("ledger.sqlite3")).unwrap();
-    let wav = wav_recording(destination.path(), &mut ledger);
+    let ledger = Mutex::new(Ledger::open(state.path().join("ledger.sqlite3")).unwrap());
+    let wav = wav_recording(destination.path(), &mut ledger.lock());
     publish_m4a(
         destination.path(),
         &wav,
-        &mut ledger,
+        &mut ledger.lock(),
         &FakeAudioTools {
             wrong_channels: false,
         },
@@ -325,7 +363,7 @@ fn changed_backup_wav_is_never_moved_to_trash() {
     assert!(matches!(
         retire_superseded_wavs_for_source(
             destination.path(),
-            &mut ledger,
+            &ledger,
             &wav.source_id,
             &FakeAudioTools {
                 wrong_channels: false,
@@ -344,7 +382,60 @@ fn changed_backup_wav_is_never_moved_to_trash() {
             .is_file()
     );
     assert!(trash.path().read_dir().unwrap().next().is_none());
-    assert_eq!(ledger.pending_superseded_wavs().unwrap().len(), 1);
+    assert_eq!(ledger.lock().pending_superseded_wavs().unwrap().len(), 1);
+}
+
+#[test]
+fn retirement_leaves_the_ledger_free_and_hashes_the_wav_last() {
+    for rewrite_wav in [false, true] {
+        let destination = tempdir().unwrap();
+        let trash = tempdir().unwrap();
+        let state = tempdir().unwrap();
+        let ledger = Mutex::new(Ledger::open(state.path().join("ledger.sqlite3")).unwrap());
+        let wav = wav_recording(destination.path(), &mut ledger.lock());
+        publish_m4a(
+            destination.path(),
+            &wav,
+            &mut ledger.lock(),
+            &FakeAudioTools {
+                wrong_channels: false,
+            },
+            &CancellationToken::default(),
+            &mut |_| {},
+        )
+        .unwrap();
+        let adapters = ContendingAdapters {
+            ledger: &ledger,
+            rewrite_wav,
+            trash: FakeTrash {
+                root: trash.path().to_path_buf(),
+            },
+        };
+
+        let result = retire_superseded_wavs_for_source(
+            destination.path(),
+            &ledger,
+            &wav.source_id,
+            &adapters,
+            &adapters,
+            &CancellationToken::default(),
+        );
+
+        if rewrite_wav {
+            assert!(matches!(
+                result,
+                Err(backup_core::error::CoreError::HashMismatch)
+            ));
+            assert!(
+                destination
+                    .path()
+                    .join(&wav.artifact.relative_path)
+                    .is_file()
+            );
+        } else {
+            assert_eq!(result.unwrap().moved_to_trash, 1);
+        }
+    }
 }
 
 #[test]
@@ -352,12 +443,12 @@ fn missing_superseded_wav_is_settled_without_a_destructive_action() {
     let destination = tempdir().unwrap();
     let trash = tempdir().unwrap();
     let state = tempdir().unwrap();
-    let mut ledger = Ledger::open(state.path().join("ledger.sqlite3")).unwrap();
-    let wav = wav_recording(destination.path(), &mut ledger);
+    let ledger = Mutex::new(Ledger::open(state.path().join("ledger.sqlite3")).unwrap());
+    let wav = wav_recording(destination.path(), &mut ledger.lock());
     publish_m4a(
         destination.path(),
         &wav,
-        &mut ledger,
+        &mut ledger.lock(),
         &FakeAudioTools {
             wrong_channels: false,
         },
@@ -369,7 +460,7 @@ fn missing_superseded_wav_is_settled_without_a_destructive_action() {
 
     let report = retire_superseded_wavs_for_source(
         destination.path(),
-        &mut ledger,
+        &ledger,
         &wav.source_id,
         &FakeAudioTools {
             wrong_channels: false,
@@ -384,7 +475,7 @@ fn missing_superseded_wav_is_settled_without_a_destructive_action() {
     assert_eq!(report.moved_to_trash, 0);
     assert_eq!(report.already_absent, 1);
     assert!(trash.path().read_dir().unwrap().next().is_none());
-    assert!(ledger.pending_superseded_wavs().unwrap().is_empty());
+    assert!(ledger.lock().pending_superseded_wavs().unwrap().is_empty());
 }
 
 #[test]
