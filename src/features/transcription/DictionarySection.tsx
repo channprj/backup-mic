@@ -37,6 +37,7 @@ const newEntry: DictionaryEntry = { id: "", term: "", aliases: [], enabled: true
  */
 export function DictionarySection({
   enabled,
+  use,
   entries,
   busy,
   row,
@@ -46,6 +47,8 @@ export function DictionarySection({
   onSave,
 }: {
   enabled: boolean;
+  /** What switching it on does. */
+  use: string;
   entries: DictionaryEntry[];
   busy: boolean;
   /** The switch's own state. */
@@ -98,7 +101,7 @@ export function DictionarySection({
       <SettingRow
         id="dictionary-enabled"
         label="사전 사용"
-        description="정식 표기를 전사 모델에 힌트로 주고, 별칭은 저장하기 전에 정식 표기로 바꿉니다."
+        description={use}
         checked={enabled}
         {...row}
         onChange={(next) => void onSave(next, entries)}

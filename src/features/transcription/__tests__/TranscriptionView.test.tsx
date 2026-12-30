@@ -772,6 +772,16 @@ describe("TranscriptionView", () => {
     expect(screen.getByRole("alert")).toHaveTextContent("내장 모델을 찾을 수 없습니다");
   });
 
+  it.each([
+    [onServer("saved"), /^정식 표기를 앞에서부터 100개까지 전사 모델에 힌트로/],
+    [onThisMac("tiny_asr"), /^정식 표기를 앞에서부터 64개까지 전사 모델에 힌트로/],
+    [onThisMac("cohere"), /이 모델은 정식 표기를 힌트로 받지 않습니다/],
+    [fresh, /^정식 표기를 전사 모델에 힌트로/],
+  ])("says how the selected model uses the dictionary", (snapshot, use) => {
+    renderView(snapshot);
+    expect(screen.getByRole("switch", { name: "사전 사용" })).toHaveAccessibleDescription(use);
+  });
+
   it("offers only the languages of the selected model and detects any other", () => {
     const options = () =>
       within(screen.getByRole("combobox", { name: "언어" }))

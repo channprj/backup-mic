@@ -21,10 +21,12 @@ import { DictionarySection } from "./DictionarySection";
 import { FolderSetting } from "./FolderSetting";
 import { ModelSection } from "./ModelSection";
 import {
+  dictionaryUse,
   formatChoices,
   isWhisper,
   jobSummary,
   languageChoices,
+  languageDetection,
   modelLanguages,
 } from "./options";
 import { TranslationSection } from "./TranslationSection";
@@ -122,11 +124,7 @@ export function TranscriptionView({
           description={
             !isSupported(language)
               ? `고른 언어(${languageChoices.find(({ value }) => value === language)?.label ?? language})는 이 모델이 지원하지 않아 자동으로 감지합니다.`
-              : onServer
-                ? "자동 감지는 서버가 녹음을 듣고 언어를 판단합니다."
-                : view.selected_model.source === "cohere"
-                  ? "자동 감지는 모델이 녹음을 들으며 언어를 판단합니다."
-                  : "자동 감지는 녹음 앞부분으로 언어를 판단합니다."
+              : languageDetection[view.selected_model.source]
           }
           value={isSupported(language) ? language : "auto"}
           choices={languageChoices.filter(({ value }) => isSupported(value))}
@@ -156,6 +154,7 @@ export function TranscriptionView({
 
       <DictionarySection
         enabled={view.dictionary_enabled}
+        use={dictionaryUse(view)}
         entries={view.dictionary}
         busy={pending.has("dictionary")}
         row={rowState("dictionary", "enabled")}

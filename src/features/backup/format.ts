@@ -325,7 +325,8 @@ export function errorCopy(messageCode: string) {
     },
     whisper_model_unavailable: {
       title: "전사 모델을 불러오지 못했습니다",
-      detail: "모델 파일이 손상됐거나 옮겨졌습니다. 다시 다운로드하거나 다른 모델을 선택해 주세요.",
+      detail:
+        "모델 파일이 손상됐거나 옮겨졌습니다. 모델 폴더에서 파일을 지우고 다시 다운로드하거나 다른 모델을 선택해 주세요.",
     },
     server_key_rejected: {
       title: "서버가 API 키를 거부했습니다",

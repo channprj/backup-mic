@@ -1,4 +1,4 @@
-Third-party software and models distributed with or downloaded by Backup Mic.
+The speech models Backup Mic comes with or downloads, and the code that runs them.
 
 TinyASR, its speech models and its language identification model
   https://huggingface.co/TelegramMessenger/TinyASR
@@ -19,6 +19,11 @@ Cohere Transcribe 2 model weights, downloaded on request
 transcribe.cpp
   MIT License (transcribe.cpp-LICENSE.txt), with ggml (ggml-LICENSE.txt),
   miniz (miniz-LICENSE.txt) and Silero VAD (SileroVAD-LICENSE.txt)
+
+Whisper model weights, downloaded on request
+  https://github.com/openai/whisper
+  GGML conversion: https://huggingface.co/ggerganov/whisper.cpp
+  MIT License, Copyright (c) 2022 OpenAI
 
 whisper.cpp
   MIT License (whisper.cpp-LICENSE.txt)

@@ -43,6 +43,31 @@ export function modelLanguages(snapshot: TranscriptionSnapshot): ReadonlyArray<s
   return snapshot.local_models.find((model) => model.id === id)?.languages ?? null;
 }
 
+type ModelSource = TranscriptionSnapshot["selected_model"]["source"];
+
+const whisperDetection = "자동 감지는 녹음 앞부분으로 언어를 판단합니다.";
+/** How each model tells the language on its own. */
+export const languageDetection: Record<ModelSource, string> = {
+  server: "자동 감지는 서버가 녹음을 듣고 언어를 판단합니다.",
+  tiny_asr: "자동 감지는 녹음을 여러 곳 들어 보고 가장 많이 나온 언어로 판단합니다.",
+  cohere: "자동 감지는 모델이 녹음을 들으며 언어를 판단합니다.",
+  catalog: whisperDetection,
+  custom: whisperDetection,
+};
+
+/** How many of the dictionary's canonical terms a model takes, where that is limited. */
+const hintLimits: Partial<Record<ModelSource, number>> = { server: 100, tiny_asr: 64, cohere: 0 };
+
+/** What the dictionary does for the selected model. */
+export function dictionaryUse({ selected_model: { source } }: TranscriptionSnapshot) {
+  const limit = hintLimits[source];
+  if (limit === 0) {
+    return "별칭은 저장하기 전에 정식 표기로 바꿉니다. 이 모델은 정식 표기를 힌트로 받지 않습니다.";
+  }
+  const terms = limit ? `정식 표기를 앞에서부터 ${limit}개까지` : "정식 표기를";
+  return `${terms} 전사 모델에 힌트로 주고, 별칭은 저장하기 전에 정식 표기로 바꿉니다.`;
+}
+
 export const isWhisper = ({ selected_model: { source } }: TranscriptionSnapshot) =>
   source === "catalog" || source === "custom";
 
