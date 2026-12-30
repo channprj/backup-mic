@@ -8,7 +8,7 @@ use backup_core::backup::available_space;
 use backup_core::destination::{disk_is_away, disk_name_in_path};
 use backup_core::error::CoreError;
 use backup_core::events::ActivitySeverity;
-use backup_core::initial_setup::DESTINATION_IDENTITY_SETTING;
+use backup_core::initial_setup::{DESTINATION_IDENTITY_SETTING, DESTINATION_SETTING};
 use backup_core::ledger::DestinationRecord;
 use backup_core::state::BackupPhase;
 use tauri::AppHandle;
@@ -119,13 +119,14 @@ impl AppState {
     }
 
     pub(super) fn look_at_storage(&self) -> StorageLook {
-        let (mut destination, mut identity, previous) = {
+        let (mut destination, generation, mut identity, previous) = {
             let runtime = self.runtime.lock();
             if !runtime.destination_configured {
                 return StorageLook::default();
             }
             (
                 runtime.destination.clone(),
+                runtime.destination_generation,
                 runtime.destination_identity.clone(),
                 runtime.snapshot.storage.clone(),
             )
@@ -139,15 +140,15 @@ impl AppState {
             .as_ref()
             .and_then(|identity| self.moved_folder(identity, &destination))
         {
-            match self.follow_folder(&moved) {
-                Ok(()) => {
+            match self.follow_folder(&destination, generation, &moved) {
+                Ok(true) => {
                     destination = moved;
                     identity = self.runtime.lock().destination_identity.clone();
                     result = check_folder(&destination, identity.as_ref());
                     followed = true;
                 }
                 // The run that holds the folder fails on its own, and the next look follows.
-                Err(CoreError::Busy) => {}
+                Ok(false) | Err(CoreError::Busy) => {}
                 Err(error) => {
                     self.report_failure("follow_destination", "persistence", &error, None, None);
                 }
@@ -234,9 +235,18 @@ impl AppState {
         .then_some(moved)
     }
 
-    /// The files moved with their folder, so the ledger's rows stay as they are.
-    fn follow_folder(&self, moved: &Path) -> Result<(), CoreError> {
+    /// The files moved with their folder, so the ledger's rows stay as they are. Returns false, and
+    /// changes nothing, when the user has chosen a folder since `destination` was looked at.
+    fn follow_folder(
+        &self,
+        destination: &Path,
+        generation: u64,
+        moved: &Path,
+    ) -> Result<bool, CoreError> {
         let _guard = self.hold_operation()?;
+        if !self.destination_snapshot_is_current(destination, generation) {
+            return Ok(false);
+        }
         let identity = FolderIdentity::of(moved);
         self.ledger.lock().persist_destination(DestinationRecord {
             path_json: &encode_path(moved)?,
@@ -245,7 +255,7 @@ impl AppState {
             updated_at: &clock::now_string(),
         })?;
         self.adopt_destination(moved.to_path_buf(), identity);
-        Ok(())
+        Ok(true)
     }
 
     /// Remembers the folder at `destination` when nothing is stored for it yet, its disk has another
@@ -263,12 +273,7 @@ impl AppState {
         if stored.as_ref() != Some(&identity)
             && let Some(encoded) = encode_identity(&identity)
         {
-            let saved = self.ledger.lock().set_setting(
-                DESTINATION_IDENTITY_SETTING,
-                &encoded,
-                &clock::now_string(),
-            );
-            match saved {
+            match self.store_identity(destination, &encoded) {
                 Ok(()) => {
                     let mut runtime = self.runtime.lock();
                     if runtime.destination == destination {
@@ -281,6 +286,20 @@ impl AppState {
             }
         }
         identity
+    }
+
+    /// Leaves the identity alone when the ledger already has another folder, which the user chose
+    /// since `destination` was looked at.
+    fn store_identity(&self, destination: &Path, identity: &str) -> Result<(), CoreError> {
+        let destination = encode_path(destination)?;
+        let mut ledger = self.ledger.lock();
+        if ledger
+            .setting(DESTINATION_SETTING)?
+            .is_some_and(|stored| stored != destination)
+        {
+            return Ok(());
+        }
+        ledger.set_setting(DESTINATION_IDENTITY_SETTING, identity, &clock::now_string())
     }
 }
 
@@ -386,7 +405,6 @@ mod tests {
 
     use backup_core::audit_log::{AuditDurability, AuditEvent, AuditLevel, AuditValue};
     use backup_core::device::VolumeDescriptor;
-    use backup_core::initial_setup::DESTINATION_SETTING;
     use backup_core::ledger::Ledger;
     use backup_core::source::{MountedSourceAuthority, SourceId, SourceRecord};
     use tempfile::{TempDir, tempdir};
@@ -627,6 +645,47 @@ mod tests {
         assert!(fixture.state.look_at_storage().followed);
         assert_eq!(fixture.state.destination(), fixture.folder("renamed"));
         assert!(fixture.state.take_storage_recovery());
+    }
+
+    #[test]
+    fn a_look_never_undoes_the_folder_chosen_while_it_ran() {
+        let fixture = Fixture::new();
+        fixture.state.look_at_storage();
+        let started_from = fixture.state.backup_destination_snapshot();
+        fs::rename(fixture.folder("backup"), fixture.folder("moved")).unwrap();
+        let picked = fixture.folder("picked");
+        fs::create_dir(&picked).unwrap();
+        assert!(fixture.state.pick_destination(picked.clone()).unwrap());
+        let stored = || {
+            (
+                fixture.setting(DESTINATION_SETTING),
+                fixture.setting(DESTINATION_IDENTITY_SETTING),
+            )
+        };
+        let chosen = stored();
+
+        let (from, generation) = &started_from;
+        assert!(
+            !fixture
+                .state
+                .follow_folder(from, *generation, &fixture.folder("moved"))
+                .unwrap()
+        );
+        fixture.state.renew_identity(from, None);
+
+        assert_eq!(fixture.state.destination(), picked);
+        assert_eq!(stored(), chosen);
+
+        // The user may also have made the folder again where it was.
+        let started_from = fixture.state.backup_destination_snapshot();
+        fixture.state.pick_destination(picked.clone()).unwrap();
+        assert!(
+            !fixture
+                .state
+                .follow_folder(&picked, started_from.1, &fixture.folder("moved"))
+                .unwrap()
+        );
+        assert_eq!(fixture.state.destination(), picked);
     }
 
     #[test]
