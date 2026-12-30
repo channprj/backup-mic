@@ -871,6 +871,7 @@ mod tests {
     /// The identity of a backup folder on a disk that is not the one the tests run on.
     pub(super) fn another_disk() -> FolderIdentity {
         FolderIdentity {
+            volume_name: Some("Archive".to_owned()),
             volume_uuid: Some("00000000-0000-4000-8000-000000000000".to_owned()),
             ..FolderIdentity::default()
         }
