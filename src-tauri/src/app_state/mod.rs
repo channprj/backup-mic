@@ -123,6 +123,11 @@ impl AppState {
                 ));
             }
         }
+        // Every published snapshot replaces the window's whole list. A list that cannot be read is
+        // reported when the window asks for it, and is no reason to refuse to start.
+        let recent_activity = ledger
+            .recent_activity(MAX_ACTIVITY_ENTRIES)
+            .unwrap_or_default();
         let backup_rules = rules.iter().map(BackupRuleDto::from).collect();
         let setup_state = setup_state_for(destination_configured, initial_setup_marker);
         let home =
@@ -167,7 +172,8 @@ impl AppState {
                     setup_state,
                     recent_activity: Vec::new(),
                     error: None,
-                },
+                }
+                .with_activity(recent_activity),
                 observed: HashMap::new(),
                 matched: HashMap::new(),
                 destination,

@@ -27,6 +27,7 @@ fn snapshot_delivers_the_newest_fifty_persisted_activities_in_order() {
     let ledger = Ledger::open(directory.path().join("ledger.sqlite3")).unwrap();
     let state = AppState::new(ledger, directory.path().to_path_buf(), false, false).unwrap();
     let snapshot = state.snapshot_with_activity().unwrap();
+    assert_eq!(state.snapshot().recent_activity, snapshot.recent_activity);
 
     assert_eq!(snapshot.recent_activity.len(), 50);
     assert_eq!(
