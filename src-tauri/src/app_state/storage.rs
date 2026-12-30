@@ -6,11 +6,11 @@ use std::{fs, io};
 
 use backup_core::backup::available_space;
 use backup_core::destination::{disk_is_away, disk_name_in_path};
-use backup_core::error::CoreError;
+use backup_core::error::{CoreError, PublicError};
 use backup_core::events::ActivitySeverity;
 use backup_core::initial_setup::{DESTINATION_IDENTITY_SETTING, DESTINATION_SETTING};
 use backup_core::ledger::DestinationRecord;
-use backup_core::state::BackupPhase;
+use backup_core::state::{BackupPhase, DeletionPhase};
 use tauri::AppHandle;
 
 use crate::clock;
@@ -205,23 +205,32 @@ impl AppState {
         if changed {
             runtime.snapshot.storage = Some(storage);
         }
-        if result.is_ok()
-            && runtime
-                .snapshot
-                .error
-                .as_ref()
-                .is_some_and(|error| UNUSABLE_CODES.contains(&error.message_code.as_str()))
-        {
-            runtime.snapshot.error = None;
-            runtime.snapshot.phase = BackupPhase::Idle;
-            runtime.snapshot.message_code = "idle".to_owned();
-            runtime.storage_recovered = true;
-            return StorageLook {
-                changed: true,
-                followed,
-            };
+        let mut cleared = false;
+        if result.is_ok() {
+            if is_unusable(&runtime.snapshot.error) {
+                runtime.snapshot.error = None;
+                runtime.snapshot.phase = BackupPhase::Idle;
+                runtime.snapshot.message_code = "idle".to_owned();
+                runtime.storage_recovered = true;
+                cleared = true;
+            }
+            for source in &mut runtime.snapshot.sources {
+                if is_unusable(&source.error) {
+                    source.error = None;
+                    if source.phase == BackupPhase::Error {
+                        source.phase = BackupPhase::Idle;
+                    }
+                    if source.retirement_outcome == DeletionPhase::Refused {
+                        source.retirement_outcome = DeletionPhase::Inactive;
+                    }
+                    cleared = true;
+                }
+            }
         }
-        StorageLook { changed, followed }
+        StorageLook {
+            changed: changed || cleared,
+            followed,
+        }
     }
 
     /// Where the bookmark finds the folder, when the app may go on using it there.
@@ -309,6 +318,12 @@ const UNUSABLE_CODES: [&str; 3] = [
     "destination_folder_missing",
     "destination_permission_denied",
 ];
+
+fn is_unusable(error: &Option<PublicError>) -> bool {
+    error
+        .as_ref()
+        .is_some_and(|error| UNUSABLE_CODES.contains(&error.message_code.as_str()))
+}
 
 pub(super) fn encode_path(path: &Path) -> Result<String, CoreError> {
     serde_json::to_string(&path.to_string_lossy()).map_err(|_| CoreError::InvalidRequest)
@@ -420,6 +435,7 @@ mod tests {
     use tempfile::{TempDir, tempdir};
     use time::macros::datetime;
 
+    use crate::dto::SourceSnapshotDto;
     use crate::platform::device_registry::MountedVolume;
     use crate::rule_runtime::MatchedSource;
 
@@ -549,6 +565,44 @@ mod tests {
         assert!(fixture.state.take_storage_recovery());
         assert!(!fixture.state.take_storage_recovery());
         fixture.write_log().unwrap();
+    }
+
+    #[test]
+    fn a_returned_folder_clears_the_error_of_every_recorder_it_caused() {
+        let fixture = Fixture::new();
+        fixture.state.look_at_storage();
+        fs::remove_dir(fixture.folder("backup")).unwrap();
+        fixture.state.look_at_storage();
+        let failed = |error: &CoreError| {
+            let mut source = SourceSnapshotDto::idle(
+                SourceId::new().as_str().to_owned(),
+                "Zoom".to_owned(),
+                "ZOOM".to_owned(),
+                None,
+            );
+            source.phase = BackupPhase::Error;
+            source.retirement_outcome = DeletionPhase::Refused;
+            source.error = Some(error.public(None));
+            source
+        };
+        let other_failure = failed(&CoreError::HashMismatch);
+        {
+            let mut runtime = fixture.state.runtime.lock();
+            runtime.snapshot.sources = vec![
+                failed(&CoreError::DestinationFolderMissing),
+                other_failure.clone(),
+            ];
+        }
+
+        fs::create_dir(fixture.folder("backup")).unwrap();
+        assert!(fixture.state.look_at_storage().changed);
+
+        let [waited, other] = &fixture.state.snapshot().sources[..] else {
+            panic!("both recorders are still listed");
+        };
+        assert_eq!((waited.phase, &waited.error), (BackupPhase::Idle, &None));
+        assert_eq!(waited.retirement_outcome, DeletionPhase::Inactive);
+        assert_eq!(*other, other_failure);
     }
 
     #[test]
