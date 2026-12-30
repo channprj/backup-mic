@@ -1,5 +1,5 @@
-//! Transcribing backed-up recordings, on the server or with whisper.cpp: settings, models, and
-//! their state.
+//! Transcribing backed-up recordings, on this Mac or on the server: settings, models, and their
+//! state.
 //!
 //! Transcription stays outside the backup run on purpose. A backup's guarantees — copy, verify,
 //! convert, retire — must not wait on a model that can take longer than the recording itself,
@@ -14,12 +14,13 @@ mod output;
 mod queue;
 pub mod server;
 mod timeline;
+mod tiny_asr;
 mod translate;
 mod worker;
 
 use std::{
     collections::{HashMap, HashSet},
-    fs,
+    fs, io,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -32,8 +33,9 @@ use backup_core::{
     audit_log::{AuditDurability, AuditEvent, AuditLevel, AuditValue},
     error::{CoreError, PublicError, PublicErrorCode},
     transcription::{
-        ModelChoice, SERVER_MODEL, SERVER_MODEL_LABEL, TranscriptionSettings, WHISPER_MODELS,
-        whisper_model,
+        COHERE_MODEL, COHERE_MODEL_BYTES, COHERE_MODEL_LABEL, ModelChoice, SERVER_LANGUAGES,
+        SERVER_MODEL, SERVER_MODEL_LABEL, TINY_ASR_LANGUAGES, TINY_ASR_MODEL, TINY_ASR_MODEL_LABEL,
+        TranscriptionSettings, WHISPER_MODELS, cohere_model_file, model_file, whisper_model,
     },
 };
 use parking_lot::Mutex;
@@ -41,12 +43,13 @@ use tauri::{AppHandle, Emitter as _};
 
 use crate::{app_state::AppState, clock, dto::destination_display_for};
 use dto::{
-    ModelDownloadDto, ModelSourceDto, SelectedModelDto, ServerKeyDto, ServerModelDto,
-    TranscriptionFolder, TranscriptionJobDto, TranscriptionSnapshotDto, WhisperModelDto,
+    LocalModelDto, ModelDownloadDto, ModelSourceDto, SelectedModelDto, ServerKeyDto,
+    ServerModelDto, TranscriptionFolder, TranscriptionJobDto, TranscriptionSnapshotDto,
+    WhisperModelDto,
 };
+use engine::LocalModel;
 use models::{
-    CurlFetcher, DownloadError, catalog_model_installed, catalog_model_path, install_catalog_model,
-    regular_file_len,
+    CurlFetcher, DownloadError, install_model, model_installed, model_path, regular_file_len,
 };
 use server::{KeyError, Server};
 
@@ -55,11 +58,18 @@ const DOWNLOAD_PUBLISH_INTERVAL: Duration = Duration::from_millis(500);
 /// How long a quitting app waits for the queue to stop what it is running.
 const STOP_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// Where models and transcripts go until the user picks somewhere else.
+/// The folder for transcripts inside the backup folder, until the user picks another one.
+const TRANSCRIPTS_FOLDER: &str = "transcripts";
+
+/// The folders the app works with unless the user picks others.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TranscriptionDefaults {
     pub models_directory: PathBuf,
-    pub output_directory: PathBuf,
+    /// The files of the model that comes with the app.
+    pub tiny_asr_directory: PathBuf,
+    /// Where transcripts can be from before they went into the backup folder. One that is there
+    /// is not written again.
+    pub former_output_directory: PathBuf,
 }
 
 #[derive(Clone)]
@@ -170,43 +180,65 @@ impl TranscriptionService {
     }
 
     pub fn folder(&self, folder: TranscriptionFolder) -> PathBuf {
-        let runtime = self.inner.runtime.lock();
-        let (chosen, default) = match folder {
-            TranscriptionFolder::Output => (
-                &runtime.settings.output_directory,
-                &self.inner.defaults.output_directory,
-            ),
-            TranscriptionFolder::Models => (
-                &runtime.settings.models_directory,
-                &self.inner.defaults.models_directory,
-            ),
-        };
-        chosen.clone().unwrap_or_else(|| default.clone())
-    }
-
-    /// The model file transcription would load, whether or not it is there yet; none for the
-    /// model on the server.
-    pub fn selected_model_path(&self) -> Option<PathBuf> {
-        let model = self.inner.runtime.lock().settings.model.clone();
-        match model {
-            ModelChoice::Server => None,
-            ModelChoice::Catalog { id } => Some(whisper_model(&id).map_or_else(
-                || self.models_directory().join(format!("ggml-{id}.bin")),
-                |model| catalog_model_path(&self.models_directory(), model),
-            )),
-            ModelChoice::Custom { path } => Some(path),
+        let settings = self.settings();
+        match folder {
+            TranscriptionFolder::Output => settings
+                .output_directory
+                .unwrap_or_else(|| self.inner.state.destination().join(TRANSCRIPTS_FOLDER)),
+            TranscriptionFolder::Models => settings
+                .models_directory
+                .unwrap_or_else(|| self.inner.defaults.models_directory.clone()),
         }
     }
 
+    /// Creates a folder for transcripts, unless it would be inside a backup folder that is gone.
+    pub fn create_output_folder(&self, path: &Path) -> io::Result<()> {
+        if self.settings().output_directory.is_some() {
+            fs::create_dir_all(path)
+        } else {
+            output::create_in_backup_folder(path)
+        }
+    }
+
+    /// The model on this Mac that transcription would load, whether or not it is there yet; none
+    /// for the model on the server.
+    pub fn selected_local_model(&self) -> Option<LocalModel> {
+        let model = self.inner.runtime.lock().settings.model.clone();
+        match model {
+            ModelChoice::Server => None,
+            ModelChoice::TinyAsr => Some(LocalModel::TinyAsr(
+                self.inner.defaults.tiny_asr_directory.clone(),
+            )),
+            ModelChoice::Cohere => Some(LocalModel::Cohere(model_path(
+                &self.models_directory(),
+                &cohere_model_file(),
+            ))),
+            ModelChoice::Catalog { id } => {
+                Some(LocalModel::Whisper(whisper_model(&id).map_or_else(
+                    || self.models_directory().join(format!("ggml-{id}.bin")),
+                    |model| model_path(&self.models_directory(), &model.file()),
+                )))
+            }
+            ModelChoice::Custom { path } => Some(LocalModel::Whisper(path)),
+        }
+    }
+
+    /// Whether the files of the model that comes with the app are there.
+    pub fn bundled_model_installed(&self) -> bool {
+        tiny_asr::is_installed(&self.inner.defaults.tiny_asr_directory)
+    }
+
     /// Whether the selected model can be used now: the server needs an API key it has not
-    /// refused, a catalog model must be fully downloaded, and a picked file must still be a
-    /// regular file.
+    /// refused, a downloaded model must be complete, and a picked file must still be a regular
+    /// file.
     pub fn selected_model_ready(&self) -> bool {
         let model = self.inner.runtime.lock().settings.model.clone();
         match model {
             ModelChoice::Server => self.server_key() == ServerKeyDto::Saved,
+            ModelChoice::TinyAsr => self.bundled_model_installed(),
+            ModelChoice::Cohere => model_installed(&self.models_directory(), &cohere_model_file()),
             ModelChoice::Catalog { id } => whisper_model(&id)
-                .is_some_and(|model| catalog_model_installed(&self.models_directory(), model)),
+                .is_some_and(|model| model_installed(&self.models_directory(), &model.file())),
             ModelChoice::Custom { path } => regular_file_len(&path).is_some_and(|len| len > 0),
         }
     }
@@ -231,12 +263,13 @@ impl TranscriptionService {
         key
     }
 
-    /// Saves a new API key and tries the waiting recordings with it.
+    /// Saves an API key the user entered and tries the waiting recordings with it.
     ///
     /// Blocking: it asks the server about the key first.
     pub fn save_server_key(&self, key: &str) -> Result<(), KeyError> {
         self.inner.server.save_key(key.trim())?;
         *self.inner.server_key.lock() = Some(ServerKeyDto::Saved);
+        self.forget_server_account()?;
         self.request_run();
         Ok(())
     }
@@ -248,8 +281,22 @@ impl TranscriptionService {
         if self.settings().model == ModelChoice::Server {
             self.cancel_job();
         }
+        self.forget_server_account()?;
         self.wake();
         Ok(())
+    }
+
+    /// Forgets whose key it was, once the key is another one or gone. Blocking.
+    fn forget_server_account(&self) -> Result<(), KeyError> {
+        let _save_guard = self.inner.save.blocking_lock();
+        if self.settings().server_account.is_none() {
+            return Ok(());
+        }
+        self.update_settings(&clock::now_string(), |settings| {
+            settings.server_account = None;
+            Ok(())
+        })
+        .map_err(|_| KeyError::Storage)
     }
 
     /// Marks the API key as refused, unless it was replaced while `used` was on its way.
@@ -285,12 +332,48 @@ impl TranscriptionService {
                 byte_count: model.byte_count,
                 english_only: model.english_only,
                 quantized: model.quantized,
-                installed: catalog_model_installed(&models_directory, model),
+                installed: model_installed(&models_directory, &model.file()),
             })
             .collect();
-        let server_model = ServerModelDto::new(self.server_key());
-        let file_display = self.selected_model_path().map(|path| self.display(&path));
+        let local_models = vec![
+            LocalModelDto {
+                id: TINY_ASR_MODEL,
+                label: TINY_ASR_MODEL_LABEL,
+                byte_count: None,
+                languages: TINY_ASR_LANGUAGES.to_vec(),
+                installed: self.bundled_model_installed(),
+            },
+            LocalModelDto {
+                id: COHERE_MODEL,
+                label: COHERE_MODEL_LABEL,
+                byte_count: Some(COHERE_MODEL_BYTES),
+                languages: SERVER_LANGUAGES.to_vec(),
+                installed: model_installed(&models_directory, &cohere_model_file()),
+            },
+        ];
+        let server_model = ServerModelDto {
+            account: settings.server_account,
+            ..ServerModelDto::new(self.server_key())
+        };
+        let file_display = match self.selected_local_model() {
+            Some(LocalModel::Whisper(path) | LocalModel::Cohere(path)) => Some(self.display(&path)),
+            Some(LocalModel::TinyAsr(_)) | None => None,
+        };
         let selected_model = match &settings.model {
+            ModelChoice::TinyAsr => SelectedModelDto {
+                source: ModelSourceDto::TinyAsr,
+                id: Some(TINY_ASR_MODEL.to_owned()),
+                label: TINY_ASR_MODEL_LABEL.to_owned(),
+                file_display,
+                ready: self.selected_model_ready(),
+            },
+            ModelChoice::Cohere => SelectedModelDto {
+                source: ModelSourceDto::Cohere,
+                id: Some(COHERE_MODEL.to_owned()),
+                label: COHERE_MODEL_LABEL.to_owned(),
+                file_display,
+                ready: self.selected_model_ready(),
+            },
             ModelChoice::Server => SelectedModelDto {
                 source: ModelSourceDto::Server,
                 id: Some(SERVER_MODEL.to_owned()),
@@ -326,7 +409,7 @@ impl TranscriptionService {
             models_directory_is_default: settings.models_directory.is_none(),
             selected_model,
             server_model,
-            local_models: Vec::new(),
+            local_models,
             models,
             download,
             formats: settings.formats,
@@ -403,9 +486,9 @@ impl TranscriptionService {
         self.inner.runtime.lock().download.is_some()
     }
 
-    /// Starts downloading a catalog model in the background. One download runs at a time.
+    /// Starts downloading a model in the background. One download runs at a time.
     pub fn start_download(&self, app: &AppHandle, model_id: &str) -> Result<(), CoreError> {
-        let model = whisper_model(model_id).ok_or(CoreError::InvalidRequest)?;
+        let model = model_file(model_id).ok_or(CoreError::InvalidRequest)?;
         let cancel = Arc::new(AtomicBool::new(false));
         {
             let mut runtime = self.inner.runtime.lock();
@@ -424,12 +507,12 @@ impl TranscriptionService {
         let service = self.clone();
         let thread_app = app.clone();
         let spawned = std::thread::Builder::new()
-            .name("whisper-model-download".to_owned())
+            .name("model-download".to_owned())
             .spawn(move || {
                 let mut last_published: Option<Instant> = None;
-                let result = install_catalog_model(
+                let result = install_model(
                     &models_directory,
-                    model,
+                    &model,
                     &CurlFetcher,
                     &cancel,
                     &mut |received| {
@@ -478,7 +561,7 @@ impl TranscriptionService {
             Err(error) => {
                 let public = public_error(error.message_code(), error.retryable());
                 self.inner.state.report_public_failure(
-                    "download_whisper_model",
+                    "download_model",
                     "model_download",
                     &public,
                     None,
@@ -592,7 +675,8 @@ mod tests {
             state,
             TranscriptionDefaults {
                 models_directory: root.path().join("whisper-models"),
-                output_directory: root.path().join("Transcripts"),
+                tiny_asr_directory: root.path().join("tinyasr"),
+                former_output_directory: root.path().join("Backup Mic Transcripts"),
             },
             // Nothing listens there, so a key is saved without an answer about it.
             Server {
@@ -619,27 +703,120 @@ mod tests {
     }
 
     #[test]
-    fn a_fresh_install_selects_the_server_and_reports_its_key_missing() {
+    fn a_fresh_install_selects_the_model_in_the_app() {
         let (service, root) = service();
         let snapshot = service.snapshot();
 
         assert!(!snapshot.enabled);
-        assert_eq!(snapshot.selected_model.source, ModelSourceDto::Server);
-        assert_eq!(snapshot.selected_model.id.as_deref(), Some(SERVER_MODEL));
+        assert_eq!(snapshot.selected_model.source, ModelSourceDto::TinyAsr);
+        assert_eq!(snapshot.selected_model.id.as_deref(), Some(TINY_ASR_MODEL));
         assert_eq!(snapshot.selected_model.file_display, None);
-        assert!(!snapshot.selected_model.ready);
+        assert!(!snapshot.selected_model.ready, "its files are not there");
+        assert!(snapshot.local_models.iter().all(|model| !model.installed));
         assert_eq!(snapshot.server_model.key, ServerKeyDto::Missing);
         assert!(snapshot.models_directory_is_default);
         assert!(snapshot.output_directory_is_default);
         assert_eq!(snapshot.models.len(), WHISPER_MODELS.len());
         assert!(snapshot.models.iter().all(|model| !model.installed));
-        assert_eq!(service.selected_model_path(), None);
+
+        let bundled = root.path().join("tinyasr");
+        fs::create_dir(&bundled).unwrap();
+        for name in ["ko.tzf", "en-ru-uk.tzf", "ja.tzf", "zh.tzf"] {
+            fs::write(bundled.join(name), b"model").unwrap();
+        }
+        assert!(!service.selected_model_ready());
+        for name in ["silero_vad.onnx", "tinylid.bin"] {
+            fs::write(bundled.join(name), b"model").unwrap();
+        }
+        assert!(service.snapshot().selected_model.ready);
+        assert!(service.snapshot().local_models[0].installed);
+        assert_eq!(
+            service.selected_local_model(),
+            Some(LocalModel::TinyAsr(bundled))
+        );
 
         choose(&service, medium());
         assert_eq!(
-            service.selected_model_path(),
-            Some(root.path().join("whisper-models/ggml-medium.bin"))
+            service.selected_local_model(),
+            Some(LocalModel::Whisper(
+                root.path().join("whisper-models/ggml-medium.bin")
+            ))
         );
+        choose(&service, ModelChoice::Server);
+        assert_eq!(service.selected_local_model(), None);
+        assert_eq!(service.snapshot().selected_model.file_display, None);
+    }
+
+    #[test]
+    fn cohere_on_this_mac_is_ready_once_its_file_is_complete() {
+        let (service, root) = service();
+        choose(&service, ModelChoice::Cohere);
+        let models = root.path().join("whisper-models");
+        fs::create_dir_all(&models).unwrap();
+        let path = models.join("cohere-transcribe-2.0-Q4_K_M.gguf");
+        let file = fs::File::create(&path).unwrap();
+        file.set_len(COHERE_MODEL_BYTES - 1).unwrap();
+        assert!(!service.selected_model_ready());
+        file.set_len(COHERE_MODEL_BYTES).unwrap();
+
+        let snapshot = service.snapshot();
+        assert_eq!(snapshot.selected_model.source, ModelSourceDto::Cohere);
+        assert_eq!(snapshot.selected_model.id.as_deref(), Some(COHERE_MODEL));
+        assert!(snapshot.selected_model.ready);
+        let display = snapshot.selected_model.file_display.unwrap();
+        assert!(display.ends_with("cohere-transcribe-2.0-Q4_K_M.gguf"));
+        assert!(snapshot.local_models[1].installed);
+        assert_eq!(
+            service.selected_local_model(),
+            Some(LocalModel::Cohere(path))
+        );
+    }
+
+    #[test]
+    fn the_account_goes_with_the_key_it_was_issued_with() {
+        let (service, _root) = service();
+        let sign_in = || {
+            service
+                .update_settings("2026-10-28T01:00:00Z", |settings| {
+                    settings.server_account = Some("person@example.com".to_owned());
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(
+                service.snapshot().server_model.account.as_deref(),
+                Some("person@example.com")
+            );
+        };
+        sign_in();
+        service
+            .save_server_key("sk-example-AAAAAAAAAAAAAAAA_-")
+            .unwrap();
+        assert_eq!(service.snapshot().server_model.account, None);
+        sign_in();
+        service.delete_server_key().unwrap();
+        assert_eq!(service.snapshot().server_model.account, None);
+        let stored = service.app_state().ledger.lock();
+        let stored = stored.read_transcription_settings().unwrap();
+        assert_eq!(stored.server_account, None);
+    }
+
+    #[test]
+    fn transcripts_go_into_the_current_backup_folder_unless_the_user_chose_another() {
+        let (service, root) = service();
+        let backup = root.path().join("Backup Mic");
+        assert_eq!(service.output_directory(), backup.join("transcripts"));
+        let display = service.snapshot().output_directory_display;
+        assert!(display.ends_with("Backup Mic/transcripts"), "{display}");
+        assert!(!backup.join("transcripts").exists(), "nothing to put there");
+
+        let chosen = root.path().join("Chosen");
+        service
+            .update_settings("2026-10-28T01:00:00Z", |settings| {
+                settings.output_directory = Some(chosen.clone());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(service.output_directory(), chosen);
     }
 
     #[test]
@@ -647,6 +824,7 @@ mod tests {
         const KEY: &str = "sk-example-AAAAAAAAAAAAAAAA_-";
         const NEXT: &str = "sk-example-BBBBBBBBBBBBBBBB_-";
         let (service, _root) = service();
+        choose(&service, ModelChoice::Server);
         assert_eq!(service.save_server_key(" short "), Err(KeyError::Rejected));
         assert!(!service.selected_model_ready());
         service.save_server_key(&format!(" {KEY}\n")).unwrap();
@@ -768,16 +946,16 @@ mod tests {
     #[ignore = "downloads 78 MB from Hugging Face"]
     fn downloads_the_tiny_model_from_the_pinned_revision() {
         let directory = tempfile::tempdir().unwrap();
-        let model = whisper_model("tiny").unwrap();
-        let path = install_catalog_model(
+        let model = model_file("tiny").unwrap();
+        let path = install_model(
             directory.path(),
-            model,
+            &model,
             &CurlFetcher,
             &AtomicBool::new(false),
             &mut |_| {},
         )
         .unwrap();
-        assert!(catalog_model_installed(directory.path(), model));
+        assert!(model_installed(directory.path(), &model));
         models::validate_custom_model(&path).expect("a catalog model starts like a ggml file");
     }
 }

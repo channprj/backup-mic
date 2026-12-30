@@ -5,7 +5,6 @@
 //! from the ledger before every file, so a change made mid-run applies to the next recording.
 
 use std::{
-    fs,
     sync::{
         Arc, PoisonError,
         atomic::{AtomicBool, Ordering},
@@ -18,7 +17,8 @@ use backup_core::{
     dictionary::DictionaryContext,
     error::CoreError,
     transcription::{
-        ModelChoice, SERVER_MODEL, SERVER_MODEL_LABEL, TranscriptionSettings, whisper_model,
+        COHERE_MODEL, COHERE_MODEL_LABEL, ModelChoice, SERVER_MODEL, SERVER_MODEL_LABEL,
+        TINY_ASR_MODEL, TINY_ASR_MODEL_LABEL, TranscriptionSettings, whisper_model,
     },
 };
 use tauri::AppHandle;
@@ -184,6 +184,10 @@ impl TranscriptionService {
                     TranscriptionPhaseDto::WaitingForModel
                 };
                 self.set_phase(app, phase, queued);
+                if settings.model == ModelChoice::TinyAsr {
+                    // Nothing the user can download brings this one back.
+                    self.show_error(app, EngineError::BundledModelUnavailable);
+                }
                 return;
             }
             let closed = *self.inner.server_closed_until.lock();
@@ -196,7 +200,7 @@ impl TranscriptionService {
                 self.set_phase(app, TranscriptionPhaseDto::WaitingForServer, queued);
                 return;
             };
-            if fs::create_dir_all(self.output_directory()).is_err() {
+            if self.create_output_folder(&candidate.output_root).is_err() {
                 self.fail_pass(app, "transcription_output_failed");
                 return;
             }
@@ -304,7 +308,7 @@ impl TranscriptionService {
             recordings,
             settings,
             &self.inner.state.destination(),
-            &self.output_directory(),
+            &self.inner.defaults.former_output_directory,
             &skipped,
             &SourceLabels {
                 rule_names,
@@ -336,6 +340,8 @@ impl TranscriptionService {
 
         let (model_audit, model_label) = match &settings.model {
             ModelChoice::Server => (SERVER_MODEL, SERVER_MODEL_LABEL.to_owned()),
+            ModelChoice::TinyAsr => (TINY_ASR_MODEL, TINY_ASR_MODEL_LABEL.to_owned()),
+            ModelChoice::Cohere => (COHERE_MODEL, COHERE_MODEL_LABEL.to_owned()),
             ModelChoice::Catalog { id } => whisper_model(id)
                 .map_or(("custom", id.clone()), |model| {
                     (model.id, model.label.to_owned())
@@ -360,8 +366,7 @@ impl TranscriptionService {
         let result = transcribe_one(
             candidate,
             &Job {
-                output_root: &self.output_directory(),
-                model_path: self.selected_model_path().as_deref(),
+                model: self.selected_local_model().as_ref(),
                 model_label: &model_label,
                 options: &settings.whisper,
                 dictionary: &dictionary,
@@ -467,12 +472,28 @@ impl TranscriptionService {
                 );
                 true
             }
+            Err(error) if !candidate.audio_path.is_file() => {
+                // The backup folder went away. The recording is found again once it is back.
+                self.audit(
+                    AuditLevel::Warning,
+                    "transcription.postponed",
+                    &[
+                        ("item", AuditValue::Text(item_field)),
+                        ("model", AuditValue::Text(model)),
+                        ("reason", AuditValue::Text(error.message_code())),
+                    ],
+                );
+                false
+            }
             Err(error) => {
                 // A missing model fails every recording the same way, so it is not held against
                 // this one. An unreachable Ollama would too, but the transcript was already
                 // written and transcribing again just to fail again is the expensive part, so
                 // the recording is skipped and the pass stops.
-                let model_problem = error == EngineError::ModelUnavailable;
+                let model_problem = matches!(
+                    error,
+                    EngineError::ModelUnavailable | EngineError::BundledModelUnavailable
+                );
                 let stop = model_problem || error == EngineError::TranslationUnavailable;
                 if !model_problem {
                     self.inner
@@ -532,6 +553,14 @@ impl TranscriptionService {
         }
     }
 
+    /// Shows an error that stays true until something changes, once.
+    fn show_error(&self, app: &AppHandle, error: EngineError) {
+        let public = public_error(error.message_code(), false);
+        if self.inner.runtime.lock().error.replace(public.clone()) != Some(public) {
+            self.publish(app);
+        }
+    }
+
     fn fail_pass(&self, app: &AppHandle, message_code: &str) {
         let public = public_error(message_code, true);
         self.inner
@@ -553,6 +582,7 @@ mod tests {
             recording_id: id.to_owned(),
             relative_path: format!("{id}.WAV").into(),
             audio_path: format!("{id}.WAV").into(),
+            output_root: "transcripts".into(),
             missing: Vec::new(),
             missing_translations: Vec::new(),
             source: String::new(),

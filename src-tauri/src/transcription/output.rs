@@ -7,7 +7,7 @@
 
 use std::{
     fs,
-    io::Write as _,
+    io::{self, Write as _},
     path::{Path, PathBuf},
 };
 
@@ -66,6 +66,17 @@ pub fn missing_formats(
         .collect()
 }
 
+/// Creates the transcripts folder inside the backup folder, but never the backup folder itself:
+/// that one is missing when its disk is away, and a stand-in would hide it.
+pub fn create_in_backup_folder(output_root: &Path) -> io::Result<()> {
+    match fs::create_dir(output_root) {
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists && output_root.is_dir() => {
+            Ok(())
+        }
+        result => result,
+    }
+}
+
 /// Writes `formats` for one recording and returns how many files were created.
 pub fn write_transcript(
     output_root: &Path,
@@ -79,8 +90,9 @@ pub fn write_transcript(
         .and_then(|format| transcript_path(output_root, relative, *format, meta.translated_into))
         .ok_or(CoreError::InvalidRequest)?;
     let parent = first.parent().ok_or(CoreError::InvalidRequest)?;
-    fs::create_dir_all(parent).map_err(CoreError::CopyFailed)?;
+    // First, so an output folder that is gone is an error and not created again.
     let canonical_root = fs::canonicalize(output_root).map_err(CoreError::CopyFailed)?;
+    fs::create_dir_all(parent).map_err(CoreError::CopyFailed)?;
     let canonical_parent = fs::canonicalize(parent).map_err(CoreError::CopyFailed)?;
     if !canonical_parent.starts_with(&canonical_root) {
         return Err(CoreError::DestinationUnavailable);
@@ -402,6 +414,33 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn a_missing_backup_folder_is_never_created_for_a_transcript() {
+        let disk = tempfile::tempdir().unwrap();
+        let backup = disk.path().join("Backup Mic");
+        let output = backup.join("transcripts");
+        let write = || {
+            write_transcript(
+                &output,
+                Path::new("DJI/a.m4a"),
+                &[TranscriptFormat::Txt],
+                &transcript(),
+                &META,
+            )
+        };
+        assert!(create_in_backup_folder(&output).is_err());
+        assert!(write().is_err());
+        assert!(!backup.exists());
+
+        fs::create_dir(&backup).unwrap();
+        create_in_backup_folder(&output).unwrap();
+        create_in_backup_folder(&output).unwrap();
+        assert_eq!(write().unwrap(), 1);
+        fs::remove_dir_all(&backup).unwrap();
+        assert!(write().is_err(), "the disk went away meanwhile");
+        assert!(!backup.exists());
     }
 
     #[cfg(unix)]

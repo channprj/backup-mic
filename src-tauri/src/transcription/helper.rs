@@ -1,11 +1,10 @@
-//! Running whisper.cpp in a process of its own: this app's executable, started with [`FLAG`].
+//! Running a model in a process of its own: this app's executable, started with [`FLAG`], or
+//! [`COHERE_HELPER`] next to it.
 //!
-//! whisper.cpp starts its own compute threads, which do not take over a lowered priority from
+//! A model runtime starts its own compute threads, which do not take over a lowered priority from
 //! the thread that calls it; a process does lower all of them, and its GPU work too. A process
-//! also returns every byte when it ends, and a whisper.cpp abort cannot take a running backup
-//! down with it.
-//!
-//! Requests go in on stdin and events come out on stdout, one JSON object per line.
+//! also returns every byte when it ends, and one that crashes cannot take a running backup down
+//! with it.
 
 use std::{
     io::{BufRead as _, BufReader, Write as _},
@@ -19,85 +18,46 @@ use std::{
 };
 
 use backup_core::{dictionary::DictionaryContext, transcription::WhisperOptions};
-use serde::{Deserialize, Serialize};
+use speech_helper::protocol::{self, Event, Request, progress};
 use tempfile::TempDir;
 
-use super::engine::{EngineError, PcmWav, Transcript, TranscriptionEngine, WhisperEngine, decode};
+use super::{
+    engine::{EngineError, LocalModel, Transcript, TranscriptionEngine, WhisperEngine, decode},
+    tiny_asr::TinyAsrEngine,
+};
 use crate::platform::macos::priority::{Priority, command_at};
 
 /// The first argument that makes this executable the helper instead of the app.
 pub const FLAG: &str = "--transcription-helper";
+/// The executable for the model whose runtime cannot be linked into this one.
+pub const COHERE_HELPER: &str = "cohere-helper";
 /// How often a running transcription checks for cancellation.
 const CANCEL_POLL: Duration = Duration::from_millis(100);
 
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
-struct Request {
-    wav: PathBuf,
-    model: PathBuf,
-    options: WhisperOptions,
-    prompt: Option<String>,
-}
-
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "event", rename_all = "snake_case")]
-enum Event {
-    Progress { percent: i32 },
-    Finished { transcript: Transcript },
-    Failed { error: EngineError },
-}
-
-/// Answers requests until stdin closes, keeping the last model loaded between them.
+/// Answers requests until stdin closes, keeping the last model loaded between them. The app
+/// starts another process for another model, so only one of the two is ever loaded.
 pub fn serve() -> ! {
     // whisper.cpp logs every model load; stdout and stderr are not for that.
     whisper_rs::install_logging_hooks();
-    let (requests, received) = channel();
-    // stdin is watched apart from the work, so the helper also ends with the app in the middle
-    // of a recording.
-    std::thread::spawn(move || {
-        for line in std::io::stdin().lines().map_while(Result::ok) {
-            let _ = requests.send(line);
-        }
-        exit_now();
-    });
-    let mut engine = WhisperEngine::default();
-    while let Ok(line) = received.recv() {
-        // The app takes a helper that ends as a failed recording.
-        let Ok(request) = serde_json::from_str::<Request>(&line) else {
-            break;
-        };
-        emit(&match answer(&mut engine, &request) {
-            Ok(transcript) => Event::Finished { transcript },
-            Err(error) => Event::Failed { error },
-        });
-    }
-    exit_now()
-}
-
-fn answer(engine: &mut WhisperEngine, request: &Request) -> Result<Transcript, EngineError> {
-    let mut wav = PcmWav::open(&request.wav).map_err(|_| EngineError::DecodeFailed)?;
-    // Tells the app that the file is open and may lose its name, before the model takes its time.
-    emit(&Event::Progress { percent: 0 });
-    engine.transcribe(
-        &mut wav,
-        &request.model,
-        &request.options,
-        request.prompt.as_deref(),
-        |percent| emit(&Event::Progress { percent }),
-    )
-}
-
-/// A failed write means the app is gone, which closing stdin already handles.
-fn emit(event: &Event) {
-    if let Ok(line) = serde_json::to_string(event) {
-        let _ = writeln!(std::io::stdout(), "{line}");
-    }
-}
-
-/// Ends the process without running exit handlers: ggml's would free the GPU device under a
-/// running transcription and abort.
-fn exit_now() -> ! {
-    // SAFETY: `_exit` only ends the process.
-    unsafe { libc::_exit(0) }
+    let mut whisper = WhisperEngine::default();
+    let mut tiny_asr = TinyAsrEngine::default();
+    protocol::serve(|wav, request| match &request.model {
+        LocalModel::Whisper(model) => whisper.transcribe(
+            wav,
+            model,
+            &request.options,
+            request.prompt.as_deref(),
+            progress,
+        ),
+        LocalModel::TinyAsr(folder) => tiny_asr.transcribe(
+            wav,
+            folder,
+            &request.options.language,
+            &request.terms,
+            progress,
+        ),
+        LocalModel::Cohere(_) => Err(EngineError::ModelUnavailable),
+    })
 }
 
 /// The app's side: decodes a recording, hands it to the helper, and waits for the text.
@@ -107,13 +67,19 @@ pub struct HelperEngine {
 }
 
 struct Running {
+    /// The only model this process is asked for.
+    model: LocalModel,
     child: Child,
     requests: ChildStdin,
     events: Receiver<Event>,
 }
 
 impl Running {
-    fn start(executable: &Path) -> Option<Self> {
+    fn start(app: &Path, model: &LocalModel) -> Option<Self> {
+        let executable = match model {
+            LocalModel::Cohere(_) => app.with_file_name(COHERE_HELPER),
+            LocalModel::Whisper(_) | LocalModel::TinyAsr(_) => app.to_owned(),
+        };
         let mut child = command_at(Priority::Background, executable.to_str()?)
             .arg(FLAG)
             .stdin(Stdio::piped())
@@ -136,6 +102,7 @@ impl Running {
             }
         });
         Some(Self {
+            model: model.clone(),
             child,
             requests,
             events,
@@ -171,7 +138,8 @@ impl HelperEngine {
         let mut running = self
             .running
             .take()
-            .or_else(|| Running::start(&self.executable))
+            .filter(|running| running.model == request.model)
+            .or_else(|| Running::start(&self.executable, &request.model))
             .ok_or(EngineError::TranscriptionFailed)?;
         writeln!(running.requests, "{line}").map_err(|_| EngineError::TranscriptionFailed)?;
         let mut wav_directory = Some(wav_directory);
@@ -204,13 +172,13 @@ impl TranscriptionEngine for HelperEngine {
     fn transcribe(
         &mut self,
         audio_path: &Path,
-        model_path: Option<&Path>,
+        model: Option<&LocalModel>,
         options: &WhisperOptions,
         dictionary: &DictionaryContext,
         cancel: &AtomicBool,
         progress: Box<dyn FnMut(i32) + Send>,
     ) -> Result<(Transcript, u64), EngineError> {
-        let model = model_path.ok_or(EngineError::ModelUnavailable)?.to_owned();
+        let model = model.ok_or(EngineError::ModelUnavailable)?.clone();
         // Decoded on this side, so a killed helper leaves no file behind.
         let (directory, wav, decoded) = decode(audio_path, cancel)?;
         let duration_ms = decoded.duration_ms();
@@ -219,6 +187,7 @@ impl TranscriptionEngine for HelperEngine {
             model,
             options: options.clone(),
             prompt: dictionary.prompt().map(str::to_owned),
+            terms: dictionary.terms().to_vec(),
         };
         let transcript = self.run(&request, directory, cancel, progress)?;
         Ok((transcript, duration_ms))
@@ -226,48 +195,5 @@ impl TranscriptionEngine for HelperEngine {
 
     fn unload(&mut self) {
         self.running = None;
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::super::engine::Segment;
-    use super::*;
-
-    #[test]
-    fn requests_and_events_survive_the_pipe_as_single_lines() {
-        let request = Request {
-            wav: PathBuf::from("/tmp/녹음 1.wav"),
-            model: PathBuf::from("/models/ggml-medium.bin"),
-            options: WhisperOptions {
-                temperature_increment: 0.2,
-                ..WhisperOptions::default()
-            },
-            prompt: Some("백업 마이크\n\"DJI\"".to_owned()),
-        };
-        let line = serde_json::to_string(&request).unwrap();
-        assert!(!line.contains('\n'));
-        assert_eq!(serde_json::from_str::<Request>(&line).unwrap(), request);
-
-        for event in [
-            Event::Progress { percent: 42 },
-            Event::Finished {
-                transcript: Transcript {
-                    language: Some("ko".to_owned()),
-                    segments: vec![Segment {
-                        start_ms: 300_010,
-                        end_ms: 301_000,
-                        text: "첫 줄\n둘째 줄".to_owned(),
-                    }],
-                },
-            },
-            Event::Failed {
-                error: EngineError::ModelUnavailable,
-            },
-        ] {
-            let line = serde_json::to_string(&event).unwrap();
-            assert!(!line.contains('\n'));
-            assert_eq!(serde_json::from_str::<Event>(&line).unwrap(), event);
-        }
     }
 }
