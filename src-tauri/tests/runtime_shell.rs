@@ -107,6 +107,10 @@ fn config_declares_one_hidden_standard_settings_singleton() {
     let config: Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
     let windows = config["app"]["windows"].as_array().unwrap();
     assert_eq!(windows.len(), 2);
+    assert!(
+        windows.iter().all(|window| window["create"] == false),
+        "a window created at launch keeps a webview running while nobody looks at it"
+    );
     let settings = windows
         .iter()
         .find(|window| window["label"] == "settings")
@@ -129,7 +133,7 @@ fn config_declares_one_hidden_standard_settings_singleton() {
 #[test]
 fn only_the_popover_hides_on_focus_loss() {
     let source = include_str!("../src/window.rs");
-    assert!(source.contains("window.label() == \"main\""));
+    assert!(source.contains("window.label() == POPOVER"));
     assert!(source.contains("WindowEvent::Focused(false)"));
 }
 
