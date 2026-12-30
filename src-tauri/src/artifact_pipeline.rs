@@ -15,7 +15,7 @@ use backup_core::{
     deletion::TrashAdapter,
     error::CoreError,
     filesystem::{is_safe_relative_path, modified_nanos},
-    hash::{hash_file, hash_file_checked},
+    hash::{hash_file, hash_file_checked, hold_uncached},
     ledger::{Ledger, VerifiedRecording},
     source::SourceId,
     state::CurrentStage,
@@ -306,6 +306,7 @@ pub fn prepare_m4a(
 
     observer(CurrentStage::Conversion);
     cancellation.check()?;
+    let _uncached = hold_uncached(&wav_path)?;
     if let Err(error) = tools.convert_aac_lc_128k(&wav_path, &part_path, cancellation) {
         cleanup_owned_part(&part_path);
         return Err(error);

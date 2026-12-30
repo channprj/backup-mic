@@ -31,6 +31,15 @@ pub(crate) fn bypass_cache(file: &File) {
     let _ = file;
 }
 
+/// Keeps a recording that another process is about to read out of the page cache. `F_NOCACHE` covers
+/// one descriptor, while this covers every reader for as long as the returned file is open.
+pub fn hold_uncached(path: &Path) -> Result<File, CoreError> {
+    let file = File::open(path).map_err(CoreError::CopyFailed)?;
+    #[cfg(target_vendor = "apple")]
+    let _ = rustix::fs::fcntl_global_nocache(&file, true);
+    Ok(file)
+}
+
 pub fn hash_file(path: &Path) -> Result<FileDigest, CoreError> {
     hash_file_checked(path, |_| Ok(()))
 }
