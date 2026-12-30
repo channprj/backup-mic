@@ -166,12 +166,17 @@ pub fn volume_is_mounted(uuid: &str) -> bool {
     })
 }
 
+pub fn is_on_startup_disk(folder: &Path) -> bool {
+    let device = |path: &Path| fs::metadata(path).ok().map(|metadata| metadata.dev());
+    device(folder).is_some_and(|folder| {
+        ["/", "/System/Volumes/Data"]
+            .iter()
+            .any(|startup| device(Path::new(startup)) == Some(folder))
+    })
+}
+
 pub fn external_volume_name(folder: &Path) -> Option<String> {
-    let device = fs::metadata(folder).ok()?.dev();
-    if ["/", "/System/Volumes/Data"]
-        .iter()
-        .any(|startup| fs::metadata(startup).is_ok_and(|metadata| metadata.dev() == device))
-    {
+    if is_on_startup_disk(folder) {
         return None;
     }
     autoreleasepool(|_| {
@@ -250,6 +255,8 @@ mod tests {
         let uuid = identity.volume_uuid.as_deref().unwrap();
 
         assert_eq!(identity.volume_name, None);
+        assert!(is_on_startup_disk(folder.path()));
+        assert!(!is_on_startup_disk(Path::new("/dev")));
         assert_eq!(volume_uuid(folder.path()).as_deref(), Some(uuid));
         assert!(volume_is_mounted(uuid));
         assert!(!volume_is_mounted("00000000-0000-0000-0000-000000000000"));

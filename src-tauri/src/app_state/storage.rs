@@ -17,8 +17,8 @@ use crate::clock;
 use crate::commands::destination_path_is_allowed;
 use crate::dto::{CloudDto, StorageDto, StorageStatusDto, safe_label};
 use crate::platform::macos::folder::{
-    FolderIdentity, check_write_access, external_volume_name, is_icloud_item, volume_is_mounted,
-    volume_uuid,
+    FolderIdentity, check_write_access, external_volume_name, is_icloud_item, is_on_startup_disk,
+    volume_is_mounted, volume_uuid,
 };
 
 use crate::transcription::backup_folder_changed;
@@ -259,13 +259,14 @@ impl AppState {
     }
 
     /// Remembers the folder at `destination` when nothing is stored for it yet, its disk has another
-    /// name, or the bookmark is stale or finds another folder.
+    /// name or UUID, or the bookmark is stale or finds another folder.
     fn renew_identity(&self, destination: &Path, stored: Option<FolderIdentity>) -> FolderIdentity {
         let canonical = fs::canonicalize(destination).ok();
         if let Some(stored) = stored.as_ref()
             && let Some((located, false)) = stored.locate()
             && Some(&located) == canonical.as_ref()
             && stored.volume_name == external_volume_name(destination)
+            && stored.volume_uuid == volume_uuid(destination)
         {
             return stored.clone();
         }
@@ -323,10 +324,17 @@ pub(super) fn check_folder(
     identity: Option<&FolderIdentity>,
 ) -> Result<(), CoreError> {
     let uuid = identity.and_then(|identity| identity.volume_uuid.as_deref());
+    // There is always a startup disk, and only one. On a new Mac or after a restore it has another
+    // UUID, and no other disk will ever be connected for the folder.
+    let was_on_startup_disk = identity.is_some_and(|identity| identity.volume_name.is_none());
     let refused = |error: &io::Error| error.kind() == io::ErrorKind::PermissionDenied;
     match fs::metadata(folder) {
         // Another disk with the same name is mounted where the backup disk was.
-        Ok(_) if uuid.is_some() && volume_uuid(folder).as_deref() != uuid => {
+        Ok(_)
+            if uuid.is_some()
+                && volume_uuid(folder).as_deref() != uuid
+                && !(was_on_startup_disk && is_on_startup_disk(folder)) =>
+        {
             return Err(CoreError::DestinationVolumeMissing);
         }
         Ok(metadata) if metadata.is_dir() => {
@@ -344,7 +352,9 @@ pub(super) fn check_folder(
         Err(error) if refused(&error) => return Err(CoreError::DestinationPermissionDenied),
         Ok(_) | Err(_) => {}
     }
-    let is_away = uuid.map_or_else(|| disk_is_away(folder), |uuid| !volume_is_mounted(uuid));
+    let is_away = uuid
+        .filter(|_| !was_on_startup_disk)
+        .map_or_else(|| disk_is_away(folder), |uuid| !volume_is_mounted(uuid));
     Err(if is_away {
         CoreError::DestinationVolumeMissing
     } else {
@@ -571,6 +581,48 @@ mod tests {
         assert_eq!(fs::read_dir(fixture.folder("backup")).unwrap().count(), 0);
         // The disk that is there must not take over the identity.
         assert_eq!(fixture.setting(DESTINATION_IDENTITY_SETTING), None);
+    }
+
+    /// A new Mac or a restored startup disk has the app's data and the folder at the same paths,
+    /// but another UUID.
+    #[test]
+    fn a_folder_on_the_startup_disk_survives_a_move_to_another_mac() {
+        let fixture = Fixture::new();
+        fixture.state.look_at_storage();
+        let here = fixture.state.runtime.lock().destination_identity.clone();
+        let from_another_mac = FolderIdentity {
+            volume_uuid: Some("00000000-0000-4000-8000-000000000000".to_owned()),
+            ..here.clone().unwrap()
+        };
+        fixture
+            .state
+            .ledger
+            .lock()
+            .set_setting(
+                DESTINATION_IDENTITY_SETTING,
+                &encode_identity(&from_another_mac).unwrap(),
+                &clock::now_string(),
+            )
+            .unwrap();
+
+        let restarted = Fixture::start(&fixture.root, fixture.folder("backup"));
+        assert!(restarted.check_destination().is_ok());
+        restarted.look_at_storage();
+
+        assert_eq!(
+            restarted.snapshot().storage.unwrap().status,
+            StorageStatusDto::Available
+        );
+        assert_eq!(
+            fixture.setting(DESTINATION_IDENTITY_SETTING),
+            encode_identity(&here.unwrap())
+        );
+
+        // Without the folder there is still no disk to wait for.
+        assert!(matches!(
+            check_folder(&fixture.folder("not moved over"), Some(&from_another_mac)),
+            Err(CoreError::DestinationFolderMissing)
+        ));
     }
 
     #[test]
