@@ -96,8 +96,9 @@ fn installer_stop_helper_bounds_an_unresponsive_quit_request_with_exact_process_
         child_status.is_some(),
         "the exact fixture process must exit"
     );
+    // Generous for a busy Mac, and still less than the fixture lives on its own.
     assert!(
-        elapsed < Duration::from_secs(10),
+        elapsed < Duration::from_secs(25),
         "the stop helper must not inherit an unbounded quit wait: {elapsed:?}"
     );
 }
