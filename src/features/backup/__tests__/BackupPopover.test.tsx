@@ -50,6 +50,9 @@ function renderPopover(snapshot = complete) {
     backupNow: vi.fn().mockResolvedValue(undefined),
     cancelBackup: vi.fn().mockResolvedValue(undefined),
     chooseDestination: vi.fn().mockResolvedValue(snapshot),
+    confirmFolderChange: vi.fn().mockResolvedValue(snapshot),
+    cancelFolderChange: vi.fn().mockResolvedValue(snapshot),
+    openPrivacySettings: vi.fn().mockResolvedValue(undefined),
     completeInitialSetup: vi.fn().mockResolvedValue(snapshot),
     saveBackupRule: vi.fn().mockResolvedValue(snapshot),
     archiveBackupRule: vi.fn().mockResolvedValue(snapshot),
@@ -259,7 +262,7 @@ describe("BackupPopover", () => {
     renderPopover(copying);
     expect(screen.getByText("녹음을 복사하고 확인하는 중")).toBeInTheDocument();
     expect(screen.getByText("완료될 때까지 녹음기를 연결해 두세요.")).toBeInTheDocument();
-    expect(screen.getByText("50 MB / 100 MB")).toBeInTheDocument();
+    expect(screen.getByText("52.4 MB / 105 MB")).toBeInTheDocument();
     expect(screen.queryByText("원본은 그대로 유지됩니다")).not.toBeInTheDocument();
     expect(screen.getByRole("progressbar", { name: "전체 백업 진행률" })).toHaveAttribute(
       "aria-valuenow",
@@ -292,7 +295,7 @@ describe("BackupPopover", () => {
       screen.getByText(text).closest("[aria-live]")?.getAttribute("aria-live");
     expect(announced("녹음을 복사하고 확인하는 중")).toBe("polite");
     expect(announced("42%")).toBe("off");
-    expect(announced("50 MB / 100 MB")).toBe("off");
+    expect(announced("52.4 MB / 105 MB")).toBe("off");
   });
 
   const ticks = () =>
@@ -629,5 +632,102 @@ describe("BackupPopover", () => {
         screen.queryByText("MIC_TX 원본을 휴지통으로 이동할까요?"),
       ).not.toBeInTheDocument();
     });
+  });
+
+  const unusable = (status: "volume_missing" | "folder_missing" | "permission_denied") => ({
+    ...manualIdle,
+    settings: { ...manualIdle.settings, automatic_backup: true },
+    storage: { ...complete.storage!, status, volume_name: "Archive", free_bytes: null },
+  });
+
+  it.each([
+    ["volume_missing", "Archive 디스크를 기다리는 중", "디스크 연결 후 백업", null],
+    ["folder_missing", "백업 폴더를 찾을 수 없습니다", "폴더 지정 후 백업", "폴더 다시 지정…"],
+    [
+      "permission_denied",
+      "백업 폴더에 접근할 권한이 없습니다",
+      "권한 허용 후 백업",
+      "시스템 설정 열기",
+    ],
+  ] as const)("explains %s where a backup would start", async (status, title, label, action) => {
+    const { actions } = renderPopover(unusable(status));
+    expect(screen.getByText(title)).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: label })).toBeDisabled();
+    expect(screen.queryByRole("button", { name: "지금 백업" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "녹음기 다시 확인 및 백업" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "백업 폴더" })).toBeDisabled();
+    expect(commandR().defaultPrevented).toBe(true);
+    expect(actions.backupNow).not.toHaveBeenCalled();
+
+    if (!action) return;
+    fireEvent.click(screen.getByRole("button", { name: action }));
+    await waitFor(() =>
+      expect(
+        status === "folder_missing" ? actions.chooseDestination : actions.openPrivacySettings,
+      ).toHaveBeenCalledOnce(),
+    );
+  });
+
+  it("says once why the folder cannot be used, but still shows any other failure", () => {
+    const failedWith = (message_code: string) => ({
+      ...error,
+      storage: unusable("folder_missing").storage,
+      message_code,
+      error: { ...error.error!, message_code },
+    });
+    const same = renderPopover(failedWith("destination_folder_missing"));
+    expect(screen.getAllByText("백업 폴더를 찾을 수 없습니다")).toHaveLength(1);
+    same.unmount();
+
+    renderPopover(failedWith("hash_mismatch"));
+    expect(screen.getByText("백업 폴더를 찾을 수 없습니다")).toBeInTheDocument();
+    expect(screen.getByText("백업 검증이 일치하지 않습니다")).toBeInTheDocument();
+  });
+
+  it("offers no Trash while the backups cannot be read again", () => {
+    const usable = renderPopover();
+    expect(screen.getAllByRole("button", { name: /휴지통/ })).not.toHaveLength(0);
+    usable.unmount();
+
+    renderPopover({ ...complete, storage: unusable("volume_missing").storage });
+    expect(screen.queryByRole("button", { name: /휴지통/ })).not.toBeInTheDocument();
+  });
+
+  it("explains the folder instead of waiting for a recorder, and still lets a running backup end", () => {
+    const { storage } = unusable("volume_missing");
+    const waiting = renderPopover({
+      ...manualIdle,
+      phase: "detecting",
+      message_code: "waiting_for_device",
+      storage,
+    });
+    expect(screen.queryByText("녹음기 연결을 기다리는 중")).not.toBeInTheDocument();
+    expect(screen.getByText("Archive 디스크를 기다리는 중")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "백업 취소" })).toBeEnabled();
+    waiting.unmount();
+
+    renderPopover({ ...copying, storage });
+    expect(screen.queryByText("Archive 디스크를 기다리는 중")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "백업 취소" })).toBeEnabled();
+  });
+
+  it("asks about a folder change in the popover as well", async () => {
+    const { actions } = renderPopover({
+      ...complete,
+      folder_change: {
+        destination_display: "~/Music/Backup Mic",
+        recording_count: 312,
+        recording_bytes: 48_200_000_000,
+        missing_count: 40,
+      },
+    });
+    const dialog = screen.getByRole("alertdialog", { name: "백업 폴더를 바꿀까요?" });
+    actions.confirmFolderChange.mockRejectedValueOnce({ message_code: "operation_busy" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "바꾸기" }));
+    expect(actions.confirmFolderChange).toHaveBeenCalledExactlyOnceWith("new_only");
+    await waitFor(() => expect(within(dialog).getByRole("alert")).toBeInTheDocument());
+    fireEvent.click(within(dialog).getByRole("button", { name: "취소" }));
+    await waitFor(() => expect(actions.cancelFolderChange).toHaveBeenCalledOnce());
   });
 });

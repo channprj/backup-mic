@@ -291,4 +291,42 @@ describe("app snapshot contract", () => {
       expect(serialized).not.toContain(forbidden);
     }
   });
+
+  test("reads the backup folder's state and nothing that locates it", () => {
+    const accepts = (change: object) =>
+      appSnapshotSchema.safeParse({ ...backupComplete, ...change }).success;
+    const { storage } = backupComplete;
+    for (const status of [
+      "available",
+      "volume_missing",
+      "folder_missing",
+      "permission_denied",
+    ]) {
+      expect(accepts({ storage: { ...storage, status } })).toBe(true);
+    }
+    for (const change of [
+      { status: "missing" },
+      { cloud: "dropbox" },
+      { free_bytes: -1 },
+      { volume_name: "" },
+      { volume_uuid: "private" },
+    ]) {
+      expect(accepts({ storage: { ...storage, ...change } })).toBe(false);
+    }
+
+    const folder_change = {
+      destination_display: "~/Music/Backup Mic",
+      recording_count: 312,
+      recording_bytes: 48_200_000_000,
+      missing_count: 40,
+    };
+    expect(accepts({ folder_change })).toBe(true);
+    for (const change of [
+      { missing_count: -1 },
+      { destination_display: "" },
+      { destination_path: "private" },
+    ]) {
+      expect(accepts({ folder_change: { ...folder_change, ...change } })).toBe(false);
+    }
+  });
 });

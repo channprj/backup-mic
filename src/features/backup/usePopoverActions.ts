@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { BackupActions } from "./client";
-import type { AppSnapshot, TrashProposalSummary } from "./contracts";
+import type { AppSnapshot, FolderChangeAnswer, TrashProposalSummary } from "./contracts";
 import { describeError, type ActionError } from "./format";
 
 function isEditableTarget(target: EventTarget | null) {
@@ -22,12 +22,13 @@ export function usePopoverActions({
   snapshot,
   actions,
   active,
-  setupComplete,
+  canBackUp,
 }: {
   snapshot: AppSnapshot;
   actions: BackupActions;
   active: boolean;
-  setupComplete: boolean;
+  /** Setup is complete and the backup folder can be used. */
+  canBackUp: boolean;
 }) {
   const [pending, setPending] = useState<string | null>(null);
   const [cancelRequested, setCancelRequested] = useState(false);
@@ -106,13 +107,13 @@ export function usePopoverActions({
         return;
       }
       event.preventDefault();
-      if (!setupComplete || active || pendingRef.current) return;
+      if (!canBackUp || active || pendingRef.current) return;
       void refreshAndBackup();
     }
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [active, refreshAndBackup, setupComplete]);
+  }, [active, canBackUp, refreshAndBackup]);
 
   const prepare = useCallback(
     async (sourceId: string) => {
@@ -139,6 +140,16 @@ export function usePopoverActions({
     [actions, run],
   );
 
+  /** Resolves to whether Rust answered; the next snapshot says whether the folder changed. */
+  const confirmFolderChange = useCallback(
+    (answer: FolderChangeAnswer) =>
+      run("folder-change", () => actions.confirmFolderChange(answer)).then(
+        () => true,
+        () => false,
+      ),
+    [actions, run],
+  );
+
   const dismissProposal = useCallback(() => {
     if (pendingRef.current === "confirm-trash") return;
     setProposal(null);
@@ -157,6 +168,7 @@ export function usePopoverActions({
     cancelCurrentBackup,
     prepare,
     confirm,
+    confirmFolderChange,
     dismissProposal,
   };
 }

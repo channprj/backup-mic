@@ -8,11 +8,11 @@ import { AutomaticTrashDialog } from "./AutomaticTrashDialog";
 import { backupClient, type BackupActions } from "./client";
 import type { AppSnapshot, BackupRule, BackupRuleDraft } from "./contracts";
 import { SnapshotUnavailable } from "./FailureAlert";
+import { FolderChangeDialog } from "./FolderChangeDialog";
 import { retirementOutcomeLabel } from "./format";
 import { RuleEditor } from "./RuleEditor";
 import { RuleList, duplicateRuleDraft } from "./RuleList";
 import {
-  FolderRow,
   SettingChoiceRow,
   SettingField,
   SettingNote,
@@ -22,6 +22,7 @@ import {
   freeSpaceReserveChoices,
   rescanIntervalChoices,
 } from "./SettingsControls";
+import { StorageRows } from "./StorageRows";
 import { useBackupSnapshot } from "./useBackupSnapshot";
 import { useSettingsPersistence } from "./useSettingsPersistence";
 
@@ -143,6 +144,9 @@ function BackupSettings({ snapshot, actions }: { snapshot: AppSnapshot; actions:
     setActionError,
     persistSetting,
     chooseDestination,
+    confirmFolderChange,
+    cancelFolderChange,
+    openPrivacySettings,
     saveRule,
     archiveRule,
     restoreDjiRule,
@@ -166,18 +170,21 @@ function BackupSettings({ snapshot, actions }: { snapshot: AppSnapshot; actions:
     .find((outcome) => outcome === "이동 중단됨" || outcome === "일부만 이동됨");
 
   return (
-    <SettingsPane failure={editing ? null : actionError} onOpenLogs={openLogs}>
+    <SettingsPane
+      failure={editing || viewSnapshot.folder_change ? null : actionError}
+      onOpenLogs={openLogs}
+    >
       <SettingsSection
-        id="backup-settings-title"
-        title="백업"
-        description="백업 위치와 기본 출력 형식을 관리합니다."
+        id="storage-title"
+        title="저장 위치"
+        description="녹음을 백업할 폴더와 디스크에 남겨 둘 공간을 정합니다."
       >
-        <FolderRow
-          label="백업 폴더"
-          display={viewSnapshot.destination_display}
+        <StorageRows
+          snapshot={viewSnapshot}
           pending={destinationPending}
           onOpen={() => void actions.openDestination()}
           onChoose={() => void chooseDestination()}
+          onOpenPrivacySettings={() => void openPrivacySettings()}
         />
         {destinationStatus ? <SettingNote tone="success">{destinationStatus}</SettingNote> : null}
         <SettingChoiceRow
@@ -193,6 +200,13 @@ function BackupSettings({ snapshot, actions }: { snapshot: AppSnapshot; actions:
             )
           }
         />
+      </SettingsSection>
+
+      <SettingsSection
+        id="backup-settings-title"
+        title="백업"
+        description="언제 백업하고 어떤 형식으로 남길지 정합니다."
+      >
         <SettingRow
           id="automatic-backup"
           label="자동으로 백업"
@@ -323,6 +337,14 @@ function BackupSettings({ snapshot, actions }: { snapshot: AppSnapshot; actions:
           setActionError(null);
           return actions.testBackupRule(draft);
         }}
+      />
+
+      <FolderChangeDialog
+        snapshot={viewSnapshot}
+        busy={destinationPending}
+        failure={actionError}
+        onConfirm={confirmFolderChange}
+        onCancel={() => void cancelFolderChange()}
       />
 
       <AutomaticTrashDialog

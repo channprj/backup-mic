@@ -18,13 +18,13 @@ import {
 import { Spinner } from "@/components/ui/spinner";
 import { cn } from "@/lib/utils";
 import type { AppSnapshot } from "./contracts";
-import { activityLabel, formatBytes, formatTime } from "./format";
+import { activityLabel, formatBytes, formatTime, type StorageProblem } from "./format";
 import { ProductMark } from "./ProductMark";
 
 export function PopoverHeader({
   mountedCount,
   setupComplete,
-  active,
+  canBackUp,
   busy,
   pending,
   onRefresh,
@@ -32,7 +32,7 @@ export function PopoverHeader({
 }: {
   mountedCount: number;
   setupComplete: boolean;
-  active: boolean;
+  canBackUp: boolean;
   busy: boolean;
   pending: string | null;
   onRefresh: () => void;
@@ -67,7 +67,7 @@ export function PopoverHeader({
             size="icon"
             aria-label="녹음기 다시 확인 및 백업"
             title="녹음기 다시 확인 및 백업 (⌘R)"
-            disabled={active || busy}
+            disabled={!canBackUp || busy}
             onClick={onRefresh}
           >
             {pending === "backup" ? <Spinner /> : <RefreshCwIcon />}
@@ -154,6 +154,7 @@ export function PopoverFooter({
   busy,
   pending,
   cancelRequested,
+  problem,
   logAvailable,
   onRefresh,
   onCancel,
@@ -166,6 +167,8 @@ export function PopoverFooter({
   busy: boolean;
   pending: string | null;
   cancelRequested: boolean;
+  /** Why the backup folder cannot be used, while that is what keeps a backup from starting. */
+  problem: StorageProblem | null;
   logAvailable: boolean;
   onRefresh: () => void;
   onCancel: () => void;
@@ -189,9 +192,9 @@ export function PopoverFooter({
               {cancelRequested ? "취소 중…" : "백업 취소"}
             </Button>
           ) : (
-            <Button className="flex-1" aria-label="지금 백업" disabled={busy} onClick={onRefresh}>
+            <Button className="flex-1" disabled={busy || problem !== null} onClick={onRefresh}>
               {pending === "backup" ? <Spinner /> : null}
-              지금 백업
+              {problem?.backupLabel ?? "지금 백업"}
             </Button>
           )}
           <ItemActions className="gap-0.5">
@@ -200,7 +203,7 @@ export function PopoverFooter({
               size="icon"
               aria-label="백업 폴더"
               title="백업 폴더 열기"
-              disabled={busy}
+              disabled={busy || problem !== null}
               onClick={onOpenDestination}
             >
               <FolderOpenIcon />

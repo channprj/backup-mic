@@ -4,12 +4,14 @@ import { z } from "zod";
 import {
   appSnapshotSchema,
   backupRuleDraftSchema,
+  folderChangeAnswerSchema,
   freeSpaceReserveGibSchema,
   rescanIntervalSecondsSchema,
   ruleTestResultSchema,
   trashProposalSummarySchema,
   type AppSnapshot,
   type BackupRuleDraft,
+  type FolderChangeAnswer,
   type RuleTestResult,
   type TrashProposalSummary,
 } from "./contracts";
@@ -35,6 +37,21 @@ export async function cancelBackup(): Promise<void> {
 
 export function chooseDestination(): Promise<AppSnapshot> {
   return invokeSnapshot("choose_destination");
+}
+
+/** Answers the question the snapshot's `folder_change` asks. */
+export function confirmFolderChange(answer: FolderChangeAnswer): Promise<AppSnapshot> {
+  return invokeSnapshot("confirm_folder_change", {
+    answer: folderChangeAnswerSchema.parse(answer),
+  });
+}
+
+export function cancelFolderChange(): Promise<AppSnapshot> {
+  return invokeSnapshot("cancel_folder_change");
+}
+
+export async function openPrivacySettings(): Promise<void> {
+  await invoke("open_privacy_settings");
 }
 
 export function completeInitialSetup(): Promise<AppSnapshot> {
@@ -131,6 +148,9 @@ export const backupClient = {
   backupNow,
   cancelBackup,
   chooseDestination,
+  confirmFolderChange,
+  cancelFolderChange,
+  openPrivacySettings,
   completeInitialSetup,
   saveBackupRule,
   archiveBackupRule,

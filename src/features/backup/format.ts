@@ -1,17 +1,21 @@
-import type { AppSnapshot } from "./contracts";
+import type { AppSnapshot, Storage } from "./contracts";
 
+/**
+ * Sizes as Finder shows them, where 1 MB is 1,000,000 bytes. The space does not break, so a number
+ * never ends a line without its unit.
+ */
 export function formatBytes(bytes: number) {
-  if (bytes < 1024) return `${bytes} B`;
-  const units = ["KB", "MB", "GB"];
-  let value = bytes / 1024;
+  if (bytes < 1000) return `${bytes}\u00a0B`;
+  const units = ["KB", "MB", "GB", "TB"];
+  let value = bytes / 1000;
   let unit = units[0];
-  for (let index = 1; index < units.length && value >= 1024; index += 1) {
-    value /= 1024;
+  for (let index = 1; index < units.length && value >= 1000; index += 1) {
+    value /= 1000;
     unit = units[index];
   }
   return `${new Intl.NumberFormat("ko-KR", {
-    maximumFractionDigits: value >= 10 ? 0 : 1,
-  }).format(value)} ${unit}`;
+    maximumFractionDigits: value >= 100 ? 0 : 1,
+  }).format(value)}\u00a0${unit}`;
 }
 
 export function formatTime(value: string | null) {
@@ -37,6 +41,53 @@ export function formatCompactTime(value: string | null) {
 
 export function isWaitingForDevice(snapshot: AppSnapshot) {
   return snapshot.phase === "detecting" && snapshot.message_code === "waiting_for_device";
+}
+
+/** Why nothing can be backed up into the folder right now, and what the button can wait for. */
+export interface StorageProblem {
+  status: Exclude<Storage["status"], "available">;
+  /** The state in one line, for the row that shows the folder. */
+  line: string;
+  title: string;
+  detail: string;
+  /** What "지금 백업" says while it cannot be pressed. */
+  backupLabel: string;
+}
+
+export function storageProblem({ storage, settings }: AppSnapshot): StorageProblem | null {
+  switch (storage?.status) {
+    case "volume_missing": {
+      const disk = storage.volume_name ? `${storage.volume_name} 디스크` : "백업 디스크";
+      const resumes = settings.automatic_backup;
+      return {
+        status: "volume_missing",
+        line: resumes
+          ? `${disk}를 연결하면 이어서 백업합니다`
+          : `${disk}를 연결하면 백업할 수 있습니다`,
+        title: `${disk}를 기다리는 중`,
+        detail: resumes
+          ? "디스크를 연결하면 이어서 백업합니다. 원본은 그대로 있습니다."
+          : "디스크를 연결한 뒤 지금 백업을 눌러 주세요. 원본은 그대로 있습니다.",
+        backupLabel: "디스크 연결 후 백업",
+      };
+    }
+    case "folder_missing":
+      return {
+        status: "folder_missing",
+        line: "백업 폴더를 찾을 수 없습니다",
+        ...errorCopy("destination_folder_missing"),
+        backupLabel: "폴더 지정 후 백업",
+      };
+    case "permission_denied":
+      return {
+        status: "permission_denied",
+        line: "이 폴더에 접근할 권한이 없습니다",
+        ...errorCopy("destination_permission_denied"),
+        backupLabel: "권한 허용 후 백업",
+      };
+    default:
+      return null;
+  }
 }
 
 /** Every file is done and only the result has to be recorded. */
@@ -78,6 +129,7 @@ const activityMessages: Record<string, string> = {
   device_removed: "녹음기 연결이 해제됐습니다",
   devices_paired: "녹음기 연결 설정을 저장했습니다",
   destination_changed: "백업 폴더를 변경했습니다",
+  destination_followed: "옮긴 백업 폴더를 따라갔습니다",
   copy_started: "녹음 백업을 시작했습니다",
   backup_complete: "복사와 검증을 마쳤습니다",
   verification_complete: "복사와 검증을 마쳤습니다",
@@ -201,6 +253,18 @@ export function errorCopy(messageCode: string) {
       detail:
         "원본은 그대로 있습니다. 백업 디스크가 연결되어 있고 백업 파일이 제자리에 있는지 확인해 주세요.",
     },
+    destination_volume_missing: {
+      title: "백업 디스크가 연결되어 있지 않습니다",
+      detail: "디스크를 연결한 뒤 다시 시도해 주세요. 원본은 그대로 있습니다.",
+    },
+    destination_folder_missing: {
+      title: "백업 폴더를 찾을 수 없습니다",
+      detail: "폴더를 옮겼거나 지운 것 같습니다. 백업할 폴더를 다시 지정해 주세요.",
+    },
+    destination_permission_denied: {
+      title: "백업 폴더에 접근할 권한이 없습니다",
+      detail: "시스템 설정의 '파일 및 폴더'에서 Backup Mic을 허용해 주세요.",
+    },
     operation_busy: {
       title: "다른 작업이 진행 중입니다",
       detail: "진행 중인 작업이 끝난 뒤 다시 시도해 주세요.",
@@ -264,7 +328,27 @@ export function errorCopy(messageCode: string) {
     server_key_rejected: {
       title: "서버가 API 키를 거부했습니다",
       detail:
-        "키를 빠짐없이 복사했는지, 사용 승인을 받은 계정의 키인지 transcribe.chann.dev에서 확인해 주세요.",
+        "Google 계정으로 다시 로그인하거나, 승인받은 계정의 키를 빠짐없이 복사했는지 확인해 주세요.",
+    },
+    server_sign_in_pending: {
+      title: "사용 승인을 기다리는 계정입니다",
+      detail: "transcribe.chann.dev에서 승인을 받은 뒤 다시 로그인해 주세요.",
+    },
+    server_sign_in_blocked: {
+      title: "이 계정으로는 서버를 쓸 수 없습니다",
+      detail: "다른 Google 계정으로 로그인하거나 이 Mac에서 전사하는 모델을 골라 주세요.",
+    },
+    server_sign_in_timed_out: {
+      title: "로그인 시간이 지났습니다",
+      detail: "다시 로그인하고 브라우저에서 끝까지 마쳐 주세요.",
+    },
+    server_sign_in_failed: {
+      title: "로그인하지 못했습니다",
+      detail: "네트워크 연결을 확인한 뒤 다시 로그인해 주세요.",
+    },
+    bundled_model_unavailable: {
+      title: "내장 모델을 찾을 수 없습니다",
+      detail: "앱을 다시 설치하거나 다른 전사 모델을 골라 주세요.",
     },
     server_key_storage_failed: {
       title: "키체인을 사용하지 못했습니다",
