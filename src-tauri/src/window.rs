@@ -123,22 +123,28 @@ pub fn hide(app: &AppHandle, label: &str) -> tauri::Result<()> {
     };
     window.hide()?;
     let turn = with_slot(app, label, Slot::hide);
-    let app = app.clone();
-    let label = label.to_owned();
+    expire(app.clone(), label.to_owned(), turn);
+    Ok(())
+}
+
+/// Destroys a window that is still hidden after [`HIDDEN_LIFETIME`], or looks again after another
+/// one while it is held open.
+fn expire(app: AppHandle, label: String, turn: u64) {
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(HIDDEN_LIFETIME).await;
         let handle = app.clone();
         // Shows and hides happen on the main thread, so deciding there cannot race them.
         let _ = app.run_on_main_thread(move || {
-            if with_slot(&handle, &label, |slot| slot.expired(turn))
-                && !is_held_open(&handle, &label)
-                && let Some(window) = handle.get_webview_window(&label)
-            {
+            if !with_slot(&handle, &label, |slot| slot.expired(turn)) {
+                return;
+            }
+            if is_held_open(&handle, &label) {
+                expire(handle, label, turn);
+            } else if let Some(window) = handle.get_webview_window(&label) {
                 let _ = window.destroy();
             }
         });
     });
-    Ok(())
 }
 
 /// The popover may have a folder picker attached or a confirmation waiting, which must outlive a
