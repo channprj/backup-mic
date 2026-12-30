@@ -449,13 +449,15 @@ pub(super) mod tests {
 
     pub(in crate::transcription) const KEY: &str = "sk-example-AAAAAAAAAAAAAAAA_-";
     /// An answer that never comes.
-    pub(in crate::transcription) const NOTHING: &str = "";
+    const NOTHING: &str = "";
     const HEARD: &str = r#"{"duration":2,"text":"안녕하세요.","segments":[{"id":0,"start":0,"end":2,"text":"안녕하세요."}],"words":[{"word":"안녕하세요.","start":1,"end":1.5}]}"#;
 
     /// A server on this Mac that gives its answers in turn and keeps what it was asked.
     pub(in crate::transcription) struct Fake {
         pub(in crate::transcription) origin: String,
         pub(in crate::transcription) asked: Arc<Mutex<Vec<String>>>,
+        /// No answer is given while a test holds this.
+        pub(in crate::transcription) hold: Arc<Mutex<()>>,
         thread: thread::JoinHandle<()>,
     }
 
@@ -465,6 +467,8 @@ pub(super) mod tests {
             let origin = format!("http://{}", listener.local_addr().unwrap());
             let asked = Arc::new(Mutex::new(Vec::new()));
             let heard = asked.clone();
+            let hold = Arc::new(Mutex::new(()));
+            let held = hold.clone();
             let thread = thread::spawn(move || {
                 for answer in answers {
                     let (mut client, _) = listener.accept().unwrap();
@@ -473,12 +477,14 @@ pub(super) mod tests {
                         // Returns once the other side is gone.
                         let _ = client.read(&mut [0]);
                     }
+                    drop(held.lock().unwrap());
                     client.write_all(answer.as_bytes()).unwrap();
                 }
             });
             Self {
                 origin,
                 asked,
+                hold,
                 thread,
             }
         }

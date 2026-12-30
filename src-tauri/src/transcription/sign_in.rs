@@ -128,14 +128,18 @@ fn connect(
         body.to_string().replace('"', "\\\"")
     );
     let arguments = ["--max-time".to_owned(), "20".to_owned()];
-    // No file for the answer, because the key is in it.
+    if cancel.load(Ordering::SeqCst) {
+        return Err(SignInError::Cancelled);
+    }
+    // No file for the answer, because the key is in it. Cancelling does not end this request: the
+    // server may have made the key already, and only the answer tells which one to take back.
     let reply = send(
         &server.origin,
         "/auth/app/token",
         &arguments,
         &config,
         None,
-        cancel,
+        &AtomicBool::new(false),
     )?;
     let issued: Issued = match reply {
         Some(reply) if reply.status == 200 => {
@@ -162,6 +166,9 @@ fn connect(
 }
 
 fn save(server: &Server, key: &str, cancel: &AtomicBool) -> Result<(), SignInError> {
+    if cancel.load(Ordering::SeqCst) {
+        return Err(SignInError::Cancelled);
+    }
     let checked = server.engine(key.to_owned()).check(cancel);
     if cancel.load(Ordering::SeqCst) {
         return Err(SignInError::Cancelled);
@@ -374,7 +381,7 @@ mod tests {
     use super::*;
     use crate::{
         platform::macos::keychain::throwaway,
-        transcription::server::tests::{Fake, KEY, NOTHING, answer},
+        transcription::server::tests::{Fake, KEY, answer},
     };
 
     const CODE: &str = "code-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
@@ -688,12 +695,13 @@ mod tests {
     }
 
     #[test]
-    fn no_process_shows_the_code_or_the_verifier_and_cancelling_ends_the_exchange() {
+    fn no_process_shows_the_code_or_the_verifier_and_a_key_made_too_late_is_taken_back() {
         let directory = tempfile::tempdir().unwrap();
-        let fake = Fake::answering(vec![NOTHING.to_owned()]);
+        let fake = Fake::answering(vec![answer(200, "", ISSUED), answer(204, "", "")]);
         let server = at(&fake, &directory);
         let cancel = AtomicBool::new(false);
         let (result, page) = with_browser(&server, &cancel, |browser| {
+            let held = fake.hold.lock().unwrap();
             thread::scope(|scope| {
                 let page = scope.spawn(|| browser.bring(&format!("code={CODE}")));
                 while fake.asked.lock().unwrap().is_empty() {
@@ -706,13 +714,18 @@ mod tests {
                 assert!(processes.contains(&fake.origin), "curl is running");
                 assert!(!processes.contains(CODE) && !processes.contains(&verifier[..43]));
                 cancel.store(true, Ordering::SeqCst);
+                thread::sleep(CANCEL_POLL * 4);
+                drop(held);
                 page.join().unwrap()
             })
         });
         assert_eq!(result, Err(SignInError::Cancelled));
         assert!(page.contains("취소했습니다"));
         assert_eq!(server.keychain.read(), Ok(None));
-        fake.asked();
+        let taken_back = fake.asked.lock().unwrap().get(1).cloned();
+        let taken_back = taken_back.expect("nobody else knows the key");
+        assert!(taken_back.starts_with("DELETE /api/app-key HTTP/1.1\r\n"));
+        assert!(taken_back.contains(KEY));
     }
 
     /// Signs in at a transcription server that runs for this test, at the address in
