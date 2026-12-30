@@ -93,9 +93,9 @@ impl Server {
         }
     }
 
-    /// Saves a key unless the server refuses it. A server that does not answer cannot tell, and
-    /// the queue finds out later.
-    pub fn save_key(&self, key: &str) -> Result<(), KeyError> {
+    /// Fails for a key that the server refuses. A server that does not answer cannot tell, and the
+    /// queue finds out later.
+    pub fn check_key(&self, key: &str) -> Result<(), KeyError> {
         if !is_key(key) {
             return Err(KeyError::Rejected);
         }
@@ -103,7 +103,7 @@ impl Server {
         if check == Err(EngineError::KeyRejected) {
             return Err(KeyError::Rejected);
         }
-        Ok(self.keychain.save(key)?)
+        Ok(())
     }
 
     /// Has the server delete a key that it issued to this app for a sign-in. One that is already
@@ -449,13 +449,15 @@ pub(super) mod tests {
 
     pub(in crate::transcription) const KEY: &str = "sk-example-AAAAAAAAAAAAAAAA_-";
     /// An answer that never comes.
-    pub(in crate::transcription) const NOTHING: &str = "";
+    const NOTHING: &str = "";
     const HEARD: &str = r#"{"duration":2,"text":"안녕하세요.","segments":[{"id":0,"start":0,"end":2,"text":"안녕하세요."}],"words":[{"word":"안녕하세요.","start":1,"end":1.5}]}"#;
 
     /// A server on this Mac that gives its answers in turn and keeps what it was asked.
     pub(in crate::transcription) struct Fake {
         pub(in crate::transcription) origin: String,
         pub(in crate::transcription) asked: Arc<Mutex<Vec<String>>>,
+        /// No answer is given while a test holds this.
+        pub(in crate::transcription) hold: Arc<Mutex<()>>,
         thread: thread::JoinHandle<()>,
     }
 
@@ -465,6 +467,8 @@ pub(super) mod tests {
             let origin = format!("http://{}", listener.local_addr().unwrap());
             let asked = Arc::new(Mutex::new(Vec::new()));
             let heard = asked.clone();
+            let hold = Arc::new(Mutex::new(()));
+            let held = hold.clone();
             let thread = thread::spawn(move || {
                 for answer in answers {
                     let (mut client, _) = listener.accept().unwrap();
@@ -473,12 +477,14 @@ pub(super) mod tests {
                         // Returns once the other side is gone.
                         let _ = client.read(&mut [0]);
                     }
+                    drop(held.lock().unwrap());
                     client.write_all(answer.as_bytes()).unwrap();
                 }
             });
             Self {
                 origin,
                 asked,
+                hold,
                 thread,
             }
         }
@@ -752,7 +758,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn a_key_is_saved_unless_the_server_refuses_it() {
+    fn a_key_is_good_unless_the_server_refuses_it() {
         let directory = tempfile::tempdir().unwrap();
         let keychain = throwaway(directory.path());
         let with = |fake: &Fake| Server {
@@ -761,17 +767,15 @@ pub(super) mod tests {
         };
 
         let refusing = Fake::answering(vec![answer(401, "", "{}")]);
-        assert_eq!(with(&refusing).save_key(KEY), Err(KeyError::Rejected));
-        assert_eq!(keychain.read(), Ok(None));
+        assert_eq!(with(&refusing).check_key(KEY), Err(KeyError::Rejected));
         assert_eq!(
-            with(&refusing).save_key("not a key"),
+            with(&refusing).check_key("not a key"),
             Err(KeyError::Rejected),
             "refused without asking"
         );
 
         let down = Fake::answering(vec![answer(502, "", "{}")]);
-        assert_eq!(with(&down).save_key(KEY), Ok(()));
-        assert_eq!(keychain.read().unwrap().as_deref(), Some(KEY));
+        assert_eq!(with(&down).check_key(KEY), Ok(()));
     }
 
     #[test]

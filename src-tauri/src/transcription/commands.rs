@@ -420,18 +420,17 @@ pub async fn open_transcription_folder(
     let path = service.folder(folder);
     let created = match folder {
         TranscriptionFolder::Output => service.create_output_folder(&path),
-        TranscriptionFolder::Models => std::fs::create_dir_all(&path),
+        TranscriptionFolder::Models => {
+            std::fs::create_dir_all(&path).map_err(CoreError::CopyFailed)
+        }
     };
-    created.map_err(|_| {
-        let backup_folder_is_gone = folder == TranscriptionFolder::Output
-            && service.settings().output_directory.is_none()
-            && !service.app_state().destination().is_dir();
+    created.map_err(|error| {
         adapter(
             service.inner(),
             operation,
             "folder_create",
-            if backup_folder_is_gone {
-                "destination_folder_missing"
+            if error.is_unusable_destination() {
+                error.diagnostic_code()
             } else {
                 "open_folder_failed"
             },
@@ -527,11 +526,13 @@ async fn change_key(
     change: impl FnOnce(&TranscriptionService) -> Result<(), KeyError> + Send + 'static,
 ) -> CommandResult {
     let worker = service.clone();
-    tauri::async_runtime::spawn_blocking(move || change(&worker))
+    let changed = tauri::async_runtime::spawn_blocking(move || change(&worker))
         .await
-        .unwrap_or(Err(KeyError::Storage))
-        .map_err(|error| adapter(service, operation, "server_key", error.message_code()))?;
-    Ok(service.publish(app))
+        .unwrap_or(Err(KeyError::Storage));
+    // Even when it failed, because an open sign-in is over by then.
+    let snapshot = service.publish(app);
+    changed.map_err(|error| adapter(service, operation, "server_key", error.message_code()))?;
+    Ok(snapshot)
 }
 
 fn set_folder(

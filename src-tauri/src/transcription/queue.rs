@@ -200,6 +200,8 @@ pub struct Job<'a> {
     pub dictionary: &'a DictionaryContext,
     /// Where translations go, when translation is set up.
     pub translation: Option<TranslationJob<'a>>,
+    /// Asked before every write, because the disk may have been replaced while the model was busy.
+    pub can_write: &'a dyn Fn() -> bool,
     pub cancel: Arc<AtomicBool>,
 }
 
@@ -237,16 +239,23 @@ pub fn transcribe_one(
         started_at: start.map(|(started_at, _)| started_at),
         translated_into: None,
     };
+    let write =
+        |formats: &[TranscriptFormat], transcript: &Transcript, meta: &TranscriptMeta<'_>| {
+            if !(job.can_write)() {
+                return Err(EngineError::OutputFailed);
+            }
+            write_transcript(
+                &candidate.output_root,
+                &candidate.relative_path,
+                formats,
+                transcript,
+                meta,
+            )
+            .map_err(|_| EngineError::OutputFailed)
+        };
     let mut files_written = 0;
     if !candidate.missing.is_empty() {
-        files_written = write_transcript(
-            &candidate.output_root,
-            &candidate.relative_path,
-            &candidate.missing,
-            &transcript,
-            &meta,
-        )
-        .map_err(|_| EngineError::OutputFailed)?;
+        files_written = write(&candidate.missing, &transcript, &meta)?;
     }
     // Written after the transcript, so a translation that fails never costs the transcript.
     let mut files_translated = 0;
@@ -255,17 +264,14 @@ pub fn transcribe_one(
         .filter(|_| !candidate.missing_translations.is_empty())
     {
         let translated = translate_transcript(&transcript, translation, job, engine)?;
-        files_translated = write_transcript(
-            &candidate.output_root,
-            &candidate.relative_path,
+        files_translated = write(
             &candidate.missing_translations,
             &translated,
             &TranscriptMeta {
                 translated_into: Some(translation.target_language),
                 ..meta
             },
-        )
-        .map_err(|_| EngineError::OutputFailed)?;
+        )?;
     }
     Ok(Finished {
         segments: transcript.segments.len(),
@@ -327,7 +333,7 @@ fn translate_transcript(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use backup_core::{
         artifact::{OutputFormat, RetirementStatus, VerifiedArtifact, VerifiedAudioProperties},
         dictionary::DictionaryEntry,
@@ -338,7 +344,11 @@ mod tests {
     use super::super::engine::{Segment, Transcript};
     use super::*;
 
-    fn recording(id: &str, relative: &str, verified_at: &str) -> VerifiedRecording {
+    pub(in crate::transcription) fn recording(
+        id: &str,
+        relative: &str,
+        verified_at: &str,
+    ) -> VerifiedRecording {
         VerifiedRecording {
             id: id.to_owned(),
             source_id: SourceId::parse(LEGACY_TX01_SOURCE_ID).unwrap(),
@@ -622,6 +632,7 @@ mod tests {
             options: &settings.whisper,
             dictionary: &dictionary,
             translation: None,
+            can_write: &|| true,
             cancel: Arc::new(AtomicBool::new(false)),
         };
 
@@ -677,6 +688,7 @@ mod tests {
             options: &settings.whisper,
             dictionary: &DictionaryContext::default(),
             translation: None,
+            can_write: &|| true,
             cancel: Arc::new(AtomicBool::new(false)),
         };
 
@@ -778,6 +790,7 @@ mod tests {
                 translator: &translator,
                 target_language: "en",
             }),
+            can_write: &|| true,
             cancel: Arc::new(AtomicBool::new(false)),
         };
 
@@ -854,6 +867,7 @@ mod tests {
                     translator: &translator,
                     target_language: "en",
                 }),
+                can_write: &|| true,
                 cancel: Arc::new(AtomicBool::new(false)),
             };
             let result = transcribe_one(
@@ -889,6 +903,53 @@ mod tests {
     }
 
     #[test]
+    fn a_disk_replaced_meanwhile_gets_neither_the_transcript_nor_the_translation() {
+        let name = "a.m4a";
+        for checks_passed in [0, 1] {
+            let fixture = Fixture::new(&[name]);
+            let settings = fixture.chosen(translating("en"));
+            let candidates = pending_candidates(
+                vec![recording("a", name, "2026-10-28T02:00:00Z")],
+                &settings,
+                fixture.destination.path(),
+                Path::new("/former"),
+                &HashSet::new(),
+                &SourceLabels::default(),
+            );
+            let translator = FakeTranslator {
+                failure: None,
+                calls: std::sync::Mutex::new(Vec::new()),
+            };
+            let checks = std::cell::Cell::new(0);
+            let job = Job {
+                model: None,
+                model_label: "Medium",
+                options: &settings.whisper,
+                dictionary: &DictionaryContext::default(),
+                translation: Some(TranslationJob {
+                    translator: &translator,
+                    target_language: "en",
+                }),
+                can_write: &|| checks.replace(checks.get() + 1) < checks_passed,
+                cancel: Arc::new(AtomicBool::new(false)),
+            };
+            let result = transcribe_one(
+                &candidates[0],
+                &job,
+                &mut ScriptedEngine {
+                    calls: 0,
+                    prompt: None,
+                },
+                Box::new(|_| {}),
+            );
+            assert_eq!(result.unwrap_err(), EngineError::OutputFailed);
+            let output = fixture.output.path();
+            assert_eq!(output.join("a.txt").exists(), checks_passed == 1);
+            assert!(!output.join("a.en.txt").exists());
+        }
+    }
+
+    #[test]
     fn a_cancelled_recording_writes_nothing() {
         let fixture = Fixture::new(&["a.m4a"]);
         let settings = fixture.chosen(enabled_since("2026-10-28T01:00:00Z"));
@@ -906,6 +967,7 @@ mod tests {
             options: &settings.whisper,
             dictionary: &DictionaryContext::default(),
             translation: None,
+            can_write: &|| true,
             cancel: Arc::new(AtomicBool::new(true)),
         };
 

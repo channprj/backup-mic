@@ -66,9 +66,9 @@ pub fn missing_formats(
         .collect()
 }
 
-/// Creates the transcripts folder inside the backup folder, but never the backup folder itself:
-/// that one is missing when its disk is away, and a stand-in would hide it.
-pub fn create_in_backup_folder(output_root: &Path) -> io::Result<()> {
+/// Creates the folder for transcripts, but never the one it is in: a backup folder that was moved
+/// or is on a disk that is away would get a stand-in that hides it.
+pub fn create_output_root(output_root: &Path) -> io::Result<()> {
     match fs::create_dir(output_root) {
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists && output_root.is_dir() => {
             Ok(())
@@ -430,13 +430,13 @@ mod tests {
                 &META,
             )
         };
-        assert!(create_in_backup_folder(&output).is_err());
+        assert!(create_output_root(&output).is_err());
         assert!(write().is_err());
         assert!(!backup.exists());
 
         fs::create_dir(&backup).unwrap();
-        create_in_backup_folder(&output).unwrap();
-        create_in_backup_folder(&output).unwrap();
+        create_output_root(&output).unwrap();
+        create_output_root(&output).unwrap();
         assert_eq!(write().unwrap(), 1);
         fs::remove_dir_all(&backup).unwrap();
         assert!(write().is_err(), "the disk went away meanwhile");
