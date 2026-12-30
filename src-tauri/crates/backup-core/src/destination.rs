@@ -51,6 +51,44 @@ pub struct RuleDestinationPlan {
     pub disposition: DestinationDisposition,
 }
 
+/// Whether another recording in the ledger already has this relative path, in whichever backup
+/// folder: the ledger holds each relative path once.
+pub type PathTaken<'a> = &'a dyn Fn(&Path) -> Result<bool, CoreError>;
+
+/// Where the file a ledger row names is now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArchivedCopy {
+    /// In this backup folder. Its content is not checked.
+    Present(PathBuf),
+    /// Not in its folder, which can be read.
+    Missing,
+    /// In an earlier backup folder that cannot be read now, such as one on an unplugged disk.
+    Away,
+}
+
+/// Looks for a ledger row's file in the folder the row is in: `archive_root`, or without one the
+/// current backup folder.
+pub fn find_archived_copy(
+    destination_root: &Path,
+    archive_root: Option<&Path>,
+    relative_path: &Path,
+) -> Result<ArchivedCopy, CoreError> {
+    let root = archive_root.unwrap_or(destination_root);
+    // A refused folder still answers for the metadata of its files, but not for its contents.
+    if fs::read_dir(root).is_err() {
+        return match archive_root {
+            Some(_) => Ok(ArchivedCopy::Away),
+            None => Err(CoreError::DestinationUnavailable),
+        };
+    }
+    match fs::symlink_metadata(root.join(relative_path)) {
+        Ok(_) => Ok(ArchivedCopy::Present(root.to_path_buf())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(ArchivedCopy::Missing),
+        Err(_) if archive_root.is_some() => Ok(ArchivedCopy::Away),
+        Err(_) => Err(CoreError::DestinationUnavailable),
+    }
+}
+
 pub fn plan_rule_file(
     source_root: &Path,
     destination_root: &Path,
@@ -58,6 +96,7 @@ pub fn plan_rule_file(
     source_id: &SourceId,
     source: RuleFileObservation,
     existing: Option<&VerifiedArtifact>,
+    taken: PathTaken<'_>,
 ) -> Result<RuleDestinationPlan, CoreError> {
     validate_rule_observation(&source)?;
     let source_path = canonical_regular_file(source_root, &source.relative_path)?;
@@ -72,6 +111,7 @@ pub fn plan_rule_file(
         source,
         source_digest,
         existing,
+        taken,
     )
 }
 
@@ -82,6 +122,7 @@ pub fn plan_rule_file_with_digest(
     source: RuleFileObservation,
     source_digest: FileDigest,
     existing: Option<&VerifiedArtifact>,
+    taken: PathTaken<'_>,
 ) -> Result<RuleDestinationPlan, CoreError> {
     validate_rule_observation(&source)?;
     if source_digest.size != source.size
@@ -106,7 +147,7 @@ pub fn plan_rule_file_with_digest(
     }
     let default_relative = default_rule_destination(rule, source_id, &source)?;
     let (relative_destination, disposition) =
-        choose_available_name(destination_root, &default_relative, &source_digest)?;
+        choose_available_name(destination_root, &default_relative, &source_digest, taken)?;
     Ok(RuleDestinationPlan {
         source,
         source_sha256: Some(source_digest.sha256),
@@ -122,6 +163,7 @@ pub fn plan_rule_file_from_metadata(
     source_id: &SourceId,
     source: RuleFileObservation,
     existing: Option<(&VerifiedArtifact, &str)>,
+    taken: PathTaken<'_>,
 ) -> Result<RuleDestinationPlan, CoreError> {
     validate_rule_observation(&source)?;
     let source_path = canonical_regular_file(source_root, &source.relative_path)?;
@@ -150,14 +192,28 @@ pub fn plan_rule_file_from_metadata(
 
     let default_relative = default_rule_destination(rule, source_id, &source)?;
     match fs::symlink_metadata(destination_root.join(&default_relative)) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(RuleDestinationPlan {
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound && !taken(&default_relative)? =>
+        {
+            Ok(RuleDestinationPlan {
+                source,
+                source_sha256: None,
+                relative_destination: default_relative,
+                disposition: DestinationDisposition::Copy,
+            })
+        }
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            Err(CoreError::CopyFailed(error))
+        }
+        _ => plan_rule_file(
+            source_root,
+            destination_root,
+            rule,
+            source_id,
             source,
-            source_sha256: None,
-            relative_destination: default_relative,
-            disposition: DestinationDisposition::Copy,
-        }),
-        Err(error) => Err(CoreError::CopyFailed(error)),
-        Ok(_) => plan_rule_file(source_root, destination_root, rule, source_id, source, None),
+            None,
+            taken,
+        ),
     }
 }
 
@@ -344,7 +400,9 @@ pub fn plan_additional_file(
         return Err(CoreError::InvalidRequest);
     }
     let (relative_destination, disposition) =
-        choose_available_name(destination_root, &default_relative, &source_digest)?;
+        choose_available_name(destination_root, &default_relative, &source_digest, &|_| {
+            Ok(false)
+        })?;
     Ok(AdditionalFilePlan {
         source,
         source_sha256: Some(source_digest.sha256),
@@ -381,7 +439,9 @@ pub fn plan_recording(
         return Err(CoreError::InvalidRequest);
     }
     let (relative_destination, disposition) =
-        choose_available_name(destination_root, &default_relative, &source_digest)?;
+        choose_available_name(destination_root, &default_relative, &source_digest, &|_| {
+            Ok(false)
+        })?;
     Ok(DestinationPlan {
         source,
         source_sha256: Some(source_digest.sha256),
@@ -422,19 +482,26 @@ fn choose_available_name(
     destination_root: &Path,
     default_relative: &Path,
     source_digest: &FileDigest,
+    taken: PathTaken<'_>,
 ) -> Result<(PathBuf, DestinationDisposition), CoreError> {
-    if let Some(disposition) =
-        disposition_for(&destination_root.join(default_relative), source_digest)?
-    {
-        if disposition == DestinationDisposition::Reuse {
-            return Ok((default_relative.to_path_buf(), disposition));
+    if !taken(default_relative)? {
+        match disposition_for(&destination_root.join(default_relative), source_digest)? {
+            None => return Ok((default_relative.to_path_buf(), DestinationDisposition::Copy)),
+            Some(DestinationDisposition::Reuse) => {
+                return Ok((
+                    default_relative.to_path_buf(),
+                    DestinationDisposition::Reuse,
+                ));
+            }
+            Some(DestinationDisposition::Copy) => {}
         }
-    } else {
-        return Ok((default_relative.to_path_buf(), DestinationDisposition::Copy));
     }
 
     for prefix_length in (8..=source_digest.sha256.len()).step_by(4) {
         let candidate = with_hash_suffix(default_relative, &source_digest.sha256[..prefix_length])?;
+        if taken(&candidate)? {
+            continue;
+        }
         match disposition_for(&destination_root.join(&candidate), source_digest)? {
             None => return Ok((candidate, DestinationDisposition::Copy)),
             Some(DestinationDisposition::Reuse) => {

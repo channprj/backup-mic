@@ -21,7 +21,7 @@ use backup_core::{
     error::CoreError,
     filesystem::modified_nanos,
     hash::hash_file,
-    ledger::{Ledger, VerifiedRecording},
+    ledger::{DestinationRecord, Ledger, VerifiedRecording},
     rule::{BackupRule, BackupRuleDraft, RuleId},
     source::{MountedSourceAuthority, SourceId, SourceRecord},
 };
@@ -366,6 +366,84 @@ fn source_destination_barrier_and_expiry_are_rechecked_before_trash() {
     }
 }
 
+#[test]
+fn a_copy_in_an_earlier_folder_is_verified_there_or_the_trash_is_refused() {
+    enum Mutation {
+        RowNotFrozen,
+        FolderAway,
+        CopyChanged,
+        None,
+    }
+    let now = OffsetDateTime::from_unix_timestamp(1_786_320_000).unwrap();
+    for mutation in [
+        Mutation::RowNotFrozen,
+        Mutation::FolderAway,
+        Mutation::CopyChanged,
+        Mutation::None,
+    ] {
+        let mut fixture = fixture(false);
+        let parent = tempdir().unwrap();
+        let earlier = parent.path().join("earlier");
+        fs::create_dir(&earlier).unwrap();
+        fs::rename(
+            fixture.destination.path().join("two.m4a"),
+            earlier.join("two.m4a"),
+        )
+        .unwrap();
+        fixture
+            .ledger
+            .change_destination(
+                DestinationRecord {
+                    path_json: "\"current\"",
+                    identity_json: None,
+                    require_settings_review: false,
+                    updated_at: STARTED_AT,
+                },
+                &earlier,
+                fixture.destination.path(),
+                &["recording-one.wav".to_owned()],
+            )
+            .unwrap();
+        if matches!(mutation, Mutation::RowNotFrozen) {
+            let refused = DeletionProposalStore::default().prepare_rule(
+                fixture.context(1, 1),
+                &fixture.rule,
+                fixture.snapshot.clone(),
+                now,
+                true,
+                &fixture.ledger,
+                &NoDeletionFaults,
+            );
+            assert!(matches!(refused, Err(CoreError::DeletionPreflightRefused)));
+            continue;
+        }
+        fixture.snapshot.files[1].archive_root = Some(earlier.clone());
+        let (mut store, proposal_id) = fixture.prepare(now);
+        match mutation {
+            Mutation::FolderAway => {
+                fs::rename(&earlier, parent.path().join("unplugged")).unwrap();
+            }
+            Mutation::CopyChanged => fs::write(earlier.join("two.m4a"), b"changed").unwrap(),
+            Mutation::RowNotFrozen | Mutation::None => {}
+        }
+        let rule = fixture.rule.clone();
+        let authority = fixture.authority.clone();
+        let trash = FakeTrash::new();
+        let result = fixture.confirm(
+            &mut store,
+            &proposal_id,
+            (&rule, &authority, 1, 1, now + Duration::seconds(1)),
+            &trash,
+        );
+        if matches!(mutation, Mutation::None) {
+            assert_eq!(result.unwrap().deleted_files, 2);
+        } else {
+            assert!(matches!(result, Err(CoreError::DeletionPreflightRefused)));
+            assert_eq!(trash.calls.load(Ordering::SeqCst), 0);
+        }
+    }
+}
+
 fn fixture(session: bool) -> Fixture {
     let source = tempdir().unwrap();
     let destination = tempdir().unwrap();
@@ -503,6 +581,7 @@ fn fixture(session: bool) -> Fixture {
             destination_relative_path: destination_relative,
             destination_size: destination_hash.size,
             destination_sha256: destination_hash.sha256,
+            archive_root: None,
         });
     }
     ledger

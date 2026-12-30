@@ -104,12 +104,11 @@ fn recover_one(
     let source_path = canonical_regular_file(source_root, &expected.source_relative_path)?;
     let source_digest = verify_source_evidence(&source_path, &expected)?;
 
+    let archived_in = expected.archive_root.as_deref().unwrap_or(destination_root);
     if expected.artifact.format == OutputFormat::M4a
-        && destination_root
-            .join(&expected.artifact.relative_path)
-            .exists()
+        && archived_in.join(&expected.artifact.relative_path).exists()
         && verify_published_artifact(
-            destination_root,
+            archived_in,
             &source_path,
             &expected,
             audio_tools,
@@ -149,6 +148,7 @@ fn recover_one(
         observed,
         source_digest,
         None,
+        &|path| ledger.relative_path_is_taken(path, Some(&expected.id)),
     )?;
     let plan = DestinationPlan {
         source: RecordingObservation {
@@ -194,6 +194,7 @@ fn recover_one(
     let prepared = prepare_m4a(
         destination_root,
         &wav,
+        &|path| ledger.relative_path_is_taken(path, Some(&wav.id)),
         audio_tools,
         cancellation,
         &mut |_| {},

@@ -277,6 +277,7 @@ fn foundation_moves_only_the_requested_generic_session_on_the_isolated_fat32_fix
         destination_relative_path: destination_relative,
         destination_size: destination_digest.size,
         destination_sha256: destination_digest.sha256.clone(),
+        archive_root: None,
     };
     let authority = MountedSourceAuthority {
         source: source.clone(),

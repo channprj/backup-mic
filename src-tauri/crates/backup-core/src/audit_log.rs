@@ -54,13 +54,17 @@ pub trait AuditSink: Send + Sync {
 pub struct FileAuditLog {
     root: PathBuf,
     log_root: PathBuf,
+    creates_root: bool,
 }
 
 impl FileAuditLog {
+    /// The log inside a backup folder. It never creates that folder: one that was moved or whose
+    /// disk is away would come back empty in the old place, and the next backup would go there.
     pub fn new(destination_root: impl AsRef<Path>) -> Self {
         Self {
             root: destination_root.as_ref().to_path_buf(),
             log_root: destination_root.as_ref().join("logs"),
+            creates_root: false,
         }
     }
 
@@ -68,6 +72,7 @@ impl FileAuditLog {
         Self {
             root: log_root.as_ref().to_path_buf(),
             log_root: log_root.as_ref().to_path_buf(),
+            creates_root: true,
         }
     }
 
@@ -99,7 +104,8 @@ impl FileAuditLog {
             .parent()
             .and_then(|parent| parent.strip_prefix(&self.root).ok())
             .ok_or(CoreError::InvalidAuditEvent)?;
-        storage::directory(&self.root, relative).map_err(CoreError::AuditLogUnavailable)
+        storage::directory(&self.root, relative, self.creates_root)
+            .map_err(CoreError::AuditLogUnavailable)
     }
 }
 

@@ -14,7 +14,8 @@ use crate::rule::{BackupRule, compile_rule};
 use crate::rule_scanner::{SelectedFileKind, scan_rule_once};
 
 use super::evidence::{
-    verify_additional_destination, verify_additional_source, verify_destination, verify_source,
+    candidate_root, verify_additional_destination, verify_additional_source, verify_destination,
+    verify_source,
 };
 use super::rule_execute::{RuleRetirementPlan, RuleRetirementTarget};
 use super::{
@@ -237,6 +238,7 @@ pub(super) fn verify_rule_ledger_authority(
             || recording.artifact.relative_path != candidate.destination_relative_path
             || recording.artifact.byte_count != candidate.destination_size
             || recording.artifact.sha256 != candidate.destination_sha256
+            || recording.archive_root != candidate.archive_root
             || !artifact_authorizes_source_retirement(&recording)
         {
             return Err(CoreError::DeletionPreflightRefused);
@@ -255,6 +257,7 @@ pub(super) fn verify_rule_ledger_authority(
             || file.artifact_relative_path != candidate.destination_relative_path
             || file.artifact_size != candidate.destination_size
             || file.artifact_sha256 != candidate.destination_sha256
+            || file.archive_root != candidate.archive_root
         {
             return Err(CoreError::DeletionPreflightRefused);
         }
@@ -331,8 +334,12 @@ pub(super) fn verify_complete_rule_snapshot(
         faults.check(DeletionFaultPoint::RevalidateSource(index))?;
         verify_source(&source_root, candidate).map_err(|_| CoreError::SourceChanged)?;
         faults.check(DeletionFaultPoint::RevalidateDestination(index))?;
-        verify_destination(&destination_root, candidate)
-            .map_err(|_| CoreError::DeletionPreflightRefused)?;
+        let root = candidate_root(
+            &source_root,
+            &destination_root,
+            candidate.archive_root.as_deref(),
+        )?;
+        verify_destination(&root, candidate).map_err(|_| CoreError::DeletionPreflightRefused)?;
     }
     for (index, candidate) in additional.iter().enumerate() {
         let index = recordings
@@ -342,7 +349,12 @@ pub(super) fn verify_complete_rule_snapshot(
         faults.check(DeletionFaultPoint::RevalidateSource(index))?;
         verify_additional_source(&source_root, candidate).map_err(|_| CoreError::SourceChanged)?;
         faults.check(DeletionFaultPoint::RevalidateDestination(index))?;
-        verify_additional_destination(&destination_root, candidate)
+        let root = candidate_root(
+            &source_root,
+            &destination_root,
+            candidate.archive_root.as_deref(),
+        )?;
+        verify_additional_destination(&root, candidate)
             .map_err(|_| CoreError::DeletionPreflightRefused)?;
     }
 

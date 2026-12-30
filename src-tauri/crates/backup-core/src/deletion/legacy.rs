@@ -14,7 +14,8 @@ use crate::ledger::Ledger;
 use crate::scanner::scan_once;
 
 use super::evidence::{
-    verify_additional_destination, verify_additional_source, verify_destination, verify_source,
+    candidate_root, verify_additional_destination, verify_additional_source, verify_destination,
+    verify_source,
 };
 use super::{
     AdditionalDeletionCandidate, DeletionCandidate, DeletionContext, DeletionFaultPoint,
@@ -79,7 +80,12 @@ pub(super) fn verify_complete_snapshot(
         faults.check(DeletionFaultPoint::RevalidateSource(index))?;
         verify_source(&source_root, candidate)?;
         faults.check(DeletionFaultPoint::RevalidateDestination(index))?;
-        verify_destination(&destination_root, candidate)?;
+        let root = candidate_root(
+            &source_root,
+            &destination_root,
+            candidate.archive_root.as_deref(),
+        )?;
+        verify_destination(&root, candidate)?;
         let mut components = candidate.source_relative_path.components();
         let first = components
             .next()
@@ -110,7 +116,12 @@ pub(super) fn verify_complete_snapshot(
         faults.check(DeletionFaultPoint::RevalidateDestination(
             candidates.len() + index,
         ))?;
-        verify_additional_destination(&destination_root, candidate)?;
+        let root = candidate_root(
+            &source_root,
+            &destination_root,
+            candidate.archive_root.as_deref(),
+        )?;
+        verify_additional_destination(&root, candidate)?;
         let mut components = candidate.source_relative_path.components();
         let first = components
             .next()
@@ -210,6 +221,7 @@ pub(super) fn verify_ledger_authority(
             || recording.artifact.relative_path != candidate.destination_relative_path
             || recording.artifact.byte_count != candidate.destination_size
             || recording.artifact.sha256 != candidate.destination_sha256
+            || recording.archive_root != candidate.archive_root
             || recording.artifact.format != OutputFormat::M4a
             || recording.conversion_status != ConversionStatus::Complete
             || recording
@@ -234,6 +246,7 @@ pub(super) fn verify_ledger_authority(
             || file.artifact_relative_path != candidate.destination_relative_path
             || file.artifact_size != candidate.destination_size
             || file.artifact_sha256 != candidate.destination_sha256
+            || file.archive_root != candidate.archive_root
         {
             return Err(CoreError::DeletionPreflightRefused);
         }

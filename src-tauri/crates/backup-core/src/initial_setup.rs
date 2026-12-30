@@ -1,6 +1,7 @@
 use crate::error::CoreError;
 
 pub const DESTINATION_SETTING: &str = "destination_path";
+pub const DESTINATION_IDENTITY_SETTING: &str = "destination_identity";
 pub const INITIAL_SETUP_SETTING: &str = "initial_setup_state";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

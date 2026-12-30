@@ -39,6 +39,8 @@ pub(crate) enum BackupTrigger {
     SourceChanged,
     /// A destination or setup change made the connected recorders eligible.
     SettingsChanged,
+    /// The backup folder can be used again after its disk was away or it could not be found.
+    DestinationAvailable,
     Manual,
 }
 
@@ -48,12 +50,20 @@ impl BackupTrigger {
             Self::DeviceDetected => "device_detected",
             Self::SourceChanged => "source_changed",
             Self::SettingsChanged => "settings_changed",
+            Self::DestinationAvailable => "destination_available",
             Self::Manual => "manual",
         }
     }
 }
 
 pub fn request_backup(app: AppHandle, state: AppState) -> Result<(), CoreError> {
+    if state
+        .backup_configuration_preflight()
+        .is_err_and(|error| error.is_unusable_destination())
+    {
+        // The folder may only have moved since the last look.
+        state.refresh_storage(&app);
+    }
     state.backup_configuration_preflight()?;
     state.request_manual_backup();
     if state.matched_sources().is_empty() {
@@ -89,7 +99,8 @@ pub(crate) fn start_backup(
     let manual_claim = match trigger {
         BackupTrigger::DeviceDetected
         | BackupTrigger::SourceChanged
-        | BackupTrigger::SettingsChanged => None,
+        | BackupTrigger::SettingsChanged
+        | BackupTrigger::DestinationAvailable => None,
         BackupTrigger::Manual => {
             let Some(claim) = state.claim_manual_backup(&scheduled_sources) else {
                 return Err(CoreError::DeviceRemoved);
@@ -178,6 +189,8 @@ pub(crate) fn start_backup(
                 state.set_error(&app, error, None);
             }
         }
+        drop(guard);
+        state.refresh_storage(&app);
     });
     if let Some(transcription) = transcription {
         transcription.wake();

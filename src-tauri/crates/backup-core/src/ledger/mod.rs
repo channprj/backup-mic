@@ -6,6 +6,7 @@
 mod activity;
 mod additional_files;
 mod devices;
+mod locations;
 mod recordings;
 mod retirement;
 mod rules;
@@ -17,6 +18,8 @@ mod sql;
 use std::path::PathBuf;
 
 use rusqlite::Connection;
+
+pub use locations::{ArchivedFile, DestinationRecord};
 
 use crate::{
     artifact::{ConversionStatus, RetirementStatus, VerifiedArtifact},
@@ -51,6 +54,8 @@ pub struct SupersededWavEvidence {
     pub relative_path: PathBuf,
     pub byte_count: u64,
     pub sha256: String,
+    /// The backup folder the WAV is in, when that is not the current one.
+    pub archive_root: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

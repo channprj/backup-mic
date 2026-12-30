@@ -414,3 +414,15 @@ fn fallback_log_can_create_missing_parent_directories() {
     let path = append_test_event(&log).unwrap();
     assert!(fs::read_to_string(path).unwrap().contains("scan.complete"));
 }
+
+#[test]
+fn a_missing_backup_folder_is_not_created_for_its_log() {
+    let fixture = tempdir().unwrap();
+    for destination in ["moved", "unplugged/Backup Mic"] {
+        let destination = fixture.path().join(destination);
+        let log = FileAuditLog::new(&destination);
+        assert!(append_test_event(&log).is_err());
+        assert!(log.ensure_directory(timestamp()).is_err());
+    }
+    assert_eq!(fs::read_dir(fixture.path()).unwrap().count(), 0);
+}

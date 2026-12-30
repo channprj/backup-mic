@@ -68,6 +68,39 @@ impl Ledger {
         Ok(file.id.clone())
     }
 
+    /// Points a companion's row at a new copy in the current backup folder.
+    pub fn replace_verified_additional_file_from_fresh_copy(
+        &mut self,
+        file: &VerifiedAdditionalFile,
+    ) -> Result<String, CoreError> {
+        validate_verified_additional_file(file)?;
+        if file.archive_root.is_some() {
+            return Err(CoreError::InvalidRequest);
+        }
+        let existing = self
+            .verified_additional_file_for_source(
+                &file.source_id,
+                &file.source_relative_path,
+                file.source_size,
+                file.source_mtime_ns,
+                &file.source_sha256,
+            )?
+            .ok_or(CoreError::LedgerCorrupt)?;
+        self.connection
+            .execute(
+                r#"UPDATE additional_files
+                   SET artifact_relative_path = ?1, backup_run_id = ?2, archive_root = NULL
+                   WHERE id = ?3"#,
+                params![
+                    path_text(&file.artifact_relative_path)?,
+                    file.backup_run_id,
+                    existing.id,
+                ],
+            )
+            .map_err(CoreError::Ledger)?;
+        Ok(existing.id)
+    }
+
     pub fn verified_additional_file(
         &self,
         id: &str,

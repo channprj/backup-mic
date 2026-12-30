@@ -27,7 +27,19 @@ impl AppState {
             }
             runtime.destination.clone()
         };
+        // Checked first, because another disk may be mounted where the backup disk was.
+        self.check_destination()?;
         FileAuditLog::new(destination).append(event, durability)
+    }
+
+    fn usable_destination(&self) -> Option<PathBuf> {
+        let destination = {
+            let runtime = self.runtime.lock();
+            runtime
+                .destination_configured
+                .then(|| runtime.destination.clone())
+        }?;
+        self.check_destination().is_ok().then_some(destination)
     }
 
     pub fn report_failure(
@@ -51,12 +63,7 @@ impl AppState {
         item_name: Option<&str>,
         context: &[(&'static str, AuditValue<'_>)],
     ) -> FailureWriteOutcome {
-        let primary_destination = {
-            let runtime = self.runtime.lock();
-            runtime
-                .destination_configured
-                .then(|| runtime.destination.clone())
-        };
+        let primary_destination = self.usable_destination();
         let public = error.public(transmitter);
         let event = FailureEvent {
             operation,
@@ -89,12 +96,7 @@ impl AppState {
         error: &PublicError,
         item_name: Option<&str>,
     ) -> FailureWriteOutcome {
-        let primary_destination = {
-            let runtime = self.runtime.lock();
-            runtime
-                .destination_configured
-                .then(|| runtime.destination.clone())
-        };
+        let primary_destination = self.usable_destination();
         let event = FailureEvent {
             operation,
             stage,
@@ -128,17 +130,21 @@ impl AppState {
     }
 
     pub fn log_directory(&self, occurred_at: time::OffsetDateTime) -> Result<PathBuf, CoreError> {
-        let runtime = self.runtime.lock();
-        if !runtime.destination_configured {
-            return Err(CoreError::InvalidRequest);
-        }
-        FileAuditLog::new(&runtime.destination).ensure_directory(occurred_at)
+        let destination = {
+            let runtime = self.runtime.lock();
+            if !runtime.destination_configured {
+                return Err(CoreError::InvalidRequest);
+            }
+            runtime.destination.clone()
+        };
+        self.check_destination()?;
+        FileAuditLog::new(destination).ensure_directory(occurred_at)
     }
 }
 
 pub(super) fn activity_entry(
     code: &str,
-    source_id: SourceId,
+    source_id: impl Into<Option<SourceId>>,
     severity: ActivitySeverity,
 ) -> ActivityEntry {
     ActivityEntry {
@@ -146,7 +152,7 @@ pub(super) fn activity_entry(
             .format(&time::format_description::well_known::Rfc3339)
             .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_owned()),
         code: code.to_owned(),
-        source_id: Some(source_id),
+        source_id: source_id.into(),
         source_label: None,
         count_value: None,
         byte_value: None,

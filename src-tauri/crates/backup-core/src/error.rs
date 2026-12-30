@@ -60,6 +60,12 @@ pub enum CoreError {
     SourceChanged,
     #[error("destination unavailable")]
     DestinationUnavailable,
+    #[error("the disk with the backup folder is not connected")]
+    DestinationVolumeMissing,
+    #[error("the backup folder does not exist")]
+    DestinationFolderMissing,
+    #[error("access to the backup folder was refused")]
+    DestinationPermissionDenied,
     #[error("insufficient destination capacity")]
     InsufficientCapacity,
     #[error("copy operation failed")]
@@ -112,6 +118,9 @@ impl CoreError {
             Self::IdentityMismatch => "identity_mismatch",
             Self::SourceChanged => "source_changed",
             Self::DestinationUnavailable => "destination_unavailable",
+            Self::DestinationVolumeMissing => "destination_volume_missing",
+            Self::DestinationFolderMissing => "destination_folder_missing",
+            Self::DestinationPermissionDenied => "destination_permission_denied",
             Self::InsufficientCapacity => "insufficient_capacity",
             Self::CopyFailed(_) => "copy_failed",
             Self::SyncFailed(_) => "sync_failed",
@@ -134,6 +143,16 @@ impl CoreError {
             Self::InvalidRequest => "invalid_request",
             Self::Cancelled => "operation_cancelled",
         }
+    }
+
+    /// Whether the backup folder cannot be used right now, so what failed can go on once it can.
+    pub fn is_unusable_destination(&self) -> bool {
+        matches!(
+            self,
+            Self::DestinationVolumeMissing
+                | Self::DestinationFolderMissing
+                | Self::DestinationPermissionDenied
+        )
     }
 
     pub fn diagnostic_io_kind(&self) -> Option<std::io::ErrorKind> {
@@ -170,9 +189,12 @@ impl CoreError {
                 false,
             ),
             Self::SourceChanged => (PublicErrorCode::SourceChanged, "source_changed", true),
-            Self::DestinationUnavailable => (
+            Self::DestinationUnavailable
+            | Self::DestinationVolumeMissing
+            | Self::DestinationFolderMissing
+            | Self::DestinationPermissionDenied => (
                 PublicErrorCode::DestinationUnavailable,
-                "destination_unavailable",
+                self.diagnostic_code(),
                 true,
             ),
             Self::InsufficientCapacity => (

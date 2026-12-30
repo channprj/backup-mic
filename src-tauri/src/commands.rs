@@ -8,13 +8,14 @@ use backup_core::{
     rule::BackupRuleDraft,
     source::SourceId,
 };
+use serde::Deserialize;
 use tauri::{AppHandle, State};
 use tauri_plugin_autostart::ManagerExt as _;
 use tauri_plugin_dialog::DialogExt as _;
 use tauri_plugin_opener::OpenerExt as _;
 
 use crate::{
-    app_state::AppState,
+    app_state::{AppState, publish_locked},
     clock,
     dto::{AppSnapshotDto, RuleTestResultDto, TrashProposalSummaryDto},
     orchestrator,
@@ -24,11 +25,13 @@ use crate::{
 
 pub(crate) use backup_core::initial_setup::DESTINATION_SETTING;
 
-pub const REGISTERED_COMMANDS: [&str; 21] = [
+pub const REGISTERED_COMMANDS: [&str; 24] = [
     "get_app_snapshot",
     "backup_now",
     "cancel_backup",
     "choose_destination",
+    "confirm_folder_change",
+    "cancel_folder_change",
     "save_backup_rule",
     "archive_backup_rule",
     "restore_dji_rule",
@@ -37,6 +40,7 @@ pub const REGISTERED_COMMANDS: [&str; 21] = [
     "confirm_trash",
     "set_autostart",
     "open_destination",
+    "open_privacy_settings",
     "quit_app",
     "show_settings",
     "set_automatic_backup",
@@ -54,7 +58,7 @@ pub fn get_app_snapshot(state: State<'_, AppState>) -> Result<AppSnapshotDto, Pu
 }
 
 #[tauri::command]
-pub fn backup_now(app: AppHandle, state: State<'_, AppState>) -> Result<(), PublicError> {
+pub async fn backup_now(app: AppHandle, state: State<'_, AppState>) -> Result<(), PublicError> {
     Reported::new(state.inner(), "backup_now").at(
         "operation_start",
         orchestrator::request_backup(app, state.inner().clone()),
@@ -104,23 +108,77 @@ pub(crate) async fn choose_destination_for_state(
         .map_err(|_| report.adapter("destination_validation", "destination_invalid", false))?;
     let destination = validate_destination(&selected, state)
         .map_err(|error| report.public("destination_validation", error))?;
-    report.at(
-        "destination_persistence",
-        state.persist_destination_for_state(app, destination, &clock::now_string()),
-    )?;
+    let changed = on_folder_thread(state, report, move |state| {
+        state.pick_destination(destination)
+    })
+    .await?;
+    drop(guard);
+    settle_folder_choice(app, report, changed)
+}
+
+/// What the user decided about a folder that does not have every backed-up recording.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FolderChangeAnswer {
+    CheckAgain,
+    NewOnly,
+}
+
+#[tauri::command]
+pub async fn confirm_folder_change(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    answer: FolderChangeAnswer,
+) -> Result<AppSnapshotDto, PublicError> {
+    let _save_guard = state.preference_save.lock().await;
+    let report = Reported::new(state.inner(), "confirm_folder_change");
+    let changed = on_folder_thread(state.inner(), report, move |state| {
+        state.confirm_folder_change(answer == FolderChangeAnswer::CheckAgain)
+    })
+    .await?;
+    settle_folder_choice(&app, report, changed)
+}
+
+#[tauri::command]
+pub fn cancel_folder_change(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<AppSnapshotDto, PublicError> {
+    state.cancel_folder_change();
+    publish_locked(&app, &mut state.runtime.lock());
+    Reported::new(state.inner(), "cancel_folder_change").snapshot()
+}
+
+/// Looking for every backed-up file in a folder can take seconds on a slow disk.
+async fn on_folder_thread(
+    state: &AppState,
+    report: Reported<'_>,
+    work: impl FnOnce(&AppState) -> Result<bool, CoreError> + Send + 'static,
+) -> Result<bool, PublicError> {
+    let worker_state = state.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || work(&worker_state))
+        .await
+        .map_err(|_| report.adapter("background_join", "operation_failed", true))?;
+    report.at("destination_persistence", result)
+}
+
+/// Publishes a changed folder, or the question about it, and starts the backup that may go there.
+fn settle_folder_choice(
+    app: &AppHandle,
+    report: Reported<'_>,
+    changed: bool,
+) -> Result<AppSnapshotDto, PublicError> {
+    let state = report.state;
+    publish_locked(app, &mut state.runtime.lock());
+    if !changed {
+        return report.snapshot();
+    }
     if let Err(error) = state.record_activity(
         app,
         activity("destination_changed", None, None, ActivitySeverity::Info),
     ) {
-        state.report_failure(
-            "choose_destination",
-            "activity_persistence",
-            &error,
-            None,
-            None,
-        );
+        state.report_failure(report.operation, "activity_persistence", &error, None, None);
     }
-    drop(guard);
     if state.automatic_backup_enabled() && state.backup_is_ready() {
         match orchestrator::start_backup(
             app.clone(),
@@ -197,6 +255,7 @@ pub async fn prepare_trash(
         }) {
             Ok(summary) => Ok(summary),
             Err(error) => {
+                let error = state.explain_with_destination(error);
                 state.report_failure("prepare_trash", "source_revalidation", &error, None, None);
                 state.set_source_deletion_error(&app, &error, &source_id);
                 Err(state.public_error_for_source(error.public(None), &source_id))
@@ -233,6 +292,7 @@ pub async fn confirm_trash(
         }) {
             Ok(()) => state.snapshot_with_activity(),
             Err(error) => {
+                let error = state.explain_with_destination(error);
                 state.report_failure("confirm_trash", "trash", &error, None, None);
                 if let Some(source_id) = &source_id {
                     state.set_source_deletion_error(&app, &error, source_id);
@@ -282,7 +342,28 @@ pub fn set_autostart(
 }
 
 #[tauri::command]
+pub fn open_privacy_settings(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), PublicError> {
+    app.opener()
+        .open_url(
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders",
+            None::<&str>,
+        )
+        .map_err(|_| {
+            Reported::new(state.inner(), "open_privacy_settings").adapter(
+                "opener_adapter",
+                "open_privacy_settings_failed",
+                true,
+            )
+        })
+}
+
+#[tauri::command]
 pub fn open_destination(app: AppHandle, state: State<'_, AppState>) -> Result<(), PublicError> {
+    Reported::new(state.inner(), "open_destination")
+        .at("folder_check", state.check_destination())?;
     let destination = state.destination();
     app.opener()
         .open_path(destination.to_string_lossy().into_owned(), None::<&str>)
@@ -696,8 +777,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn exposes_exactly_the_nineteen_approved_commands() {
-        assert_eq!(REGISTERED_COMMANDS.len(), 21);
+    fn exposes_exactly_the_approved_commands() {
+        assert_eq!(REGISTERED_COMMANDS.len(), 24);
         assert!(REGISTERED_COMMANDS.contains(&"cancel_backup"));
         assert!(REGISTERED_COMMANDS.contains(&"complete_initial_setup"));
         let serialized = serde_json::to_string(&REGISTERED_COMMANDS).unwrap();

@@ -494,7 +494,8 @@ impl Ledger {
                        artifact_valid_frames = NULL, artifact_duration_micros = NULL,
                        conversion_status = 'not_required', conversion_error_code = NULL,
                        superseded_wav_relative_path = NULL, superseded_wav_size = NULL,
-                       superseded_wav_sha256 = NULL, superseded_wav_retirement_status = 'none'
+                       superseded_wav_sha256 = NULL, superseded_wav_retirement_status = 'none',
+                       archive_root = NULL
                    WHERE id = ?5 AND source_id = ?6 AND source_relative_path = ?7
                      AND source_size = ?8 AND source_mtime_ns = ?9
                      AND source_sha256 = ?10 AND destination_relative_path = ?11
@@ -655,7 +656,7 @@ impl Ledger {
             .connection
             .prepare(
                 r#"SELECT id, source_id, superseded_wav_relative_path,
-                          superseded_wav_size, superseded_wav_sha256
+                          superseded_wav_size, superseded_wav_sha256, archive_root
                    FROM recordings
                    WHERE superseded_wav_retirement_status = 'pending'
                    ORDER BY superseded_wav_relative_path, id"#,
@@ -669,11 +670,13 @@ impl Ledger {
                     row.get::<_, Option<String>>(2)?,
                     row.get::<_, Option<i64>>(3)?,
                     row.get::<_, Option<String>>(4)?,
+                    row.get::<_, Option<String>>(5)?,
                 ))
             })
             .map_err(CoreError::Ledger)?;
         rows.map(|row| {
-            let (recording_id, source_id, path, size, sha256) = row.map_err(CoreError::Ledger)?;
+            let (recording_id, source_id, path, size, sha256, archive_root) =
+                row.map_err(CoreError::Ledger)?;
             let (Some(path), Some(size), Some(sha256)) = (path, size, sha256) else {
                 return Err(CoreError::LedgerCorrupt);
             };
@@ -691,6 +694,7 @@ impl Ledger {
                 relative_path,
                 byte_count,
                 sha256,
+                archive_root: archive_root.map(PathBuf::from),
             })
         })
         .collect()

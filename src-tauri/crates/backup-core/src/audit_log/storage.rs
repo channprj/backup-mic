@@ -13,10 +13,12 @@ const DIRECTORY_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::CLOEXEC);
 
 #[cfg(unix)]
-fn child_directory(parent: &File, name: &OsStr) -> io::Result<File> {
-    match mkdirat(parent, name, Mode::RWXU) {
-        Ok(()) | Err(rustix::io::Errno::EXIST) => {}
-        Err(error) => return Err(error.into()),
+fn child_directory(parent: &File, name: &OsStr, create: bool) -> io::Result<File> {
+    if create {
+        match mkdirat(parent, name, Mode::RWXU) {
+            Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+            Err(error) => return Err(error.into()),
+        }
     }
     openat(parent, name, DIRECTORY_FLAGS, Mode::empty())
         .map(File::from)
@@ -24,7 +26,7 @@ fn child_directory(parent: &File, name: &OsStr) -> io::Result<File> {
 }
 
 #[cfg(unix)]
-pub(super) fn directory(root: &Path, relative: &Path) -> io::Result<File> {
+pub(super) fn directory(root: &Path, relative: &Path, create_root: bool) -> io::Result<File> {
     use std::path::Component;
 
     if relative
@@ -66,10 +68,10 @@ pub(super) fn directory(root: &Path, relative: &Path) -> io::Result<File> {
     };
     let mut directory = File::from(open(&canonical_parent, DIRECTORY_FLAGS, Mode::empty())?);
     for name in names.iter().rev() {
-        directory = child_directory(&directory, name)?;
+        directory = child_directory(&directory, name, create_root)?;
     }
     for component in relative.components() {
-        directory = child_directory(&directory, component.as_os_str())?;
+        directory = child_directory(&directory, component.as_os_str(), true)?;
     }
     Ok(directory)
 }
@@ -99,7 +101,7 @@ pub(super) fn append_file(parent: &File, name: &OsStr) -> io::Result<File> {
 // The application targets macOS. Do not silently use link-following I/O on an
 // unsupported platform if the core is built independently.
 #[cfg(not(unix))]
-pub(super) fn directory(_root: &Path, _relative: &Path) -> io::Result<File> {
+pub(super) fn directory(_root: &Path, _relative: &Path, _create_root: bool) -> io::Result<File> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "safe log I/O requires Unix",
@@ -125,7 +127,7 @@ mod tests {
         let root = fixture.path().join("logs");
         let outside = fixture.path().join("outside");
         fs::create_dir(&outside).unwrap();
-        let held = directory(&root, Path::new("2026/09")).unwrap();
+        let held = directory(&root, Path::new("2026/09"), true).unwrap();
         let month = root.join("2026/09");
         fs::rename(&month, root.join("2026/original")).unwrap();
         symlink(&outside, &month).unwrap();

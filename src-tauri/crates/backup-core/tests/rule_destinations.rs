@@ -1,8 +1,15 @@
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 use backup_core::{
     artifact::{OutputFormat, VerifiedArtifact},
-    destination::{DestinationDisposition, plan_rule_file, plan_rule_file_from_metadata},
+    destination::{
+        ArchivedCopy, DestinationDisposition, find_archived_copy, plan_rule_file,
+        plan_rule_file_from_metadata,
+    },
+    error::CoreError,
     hash::hash_file,
     rule::{BackupRule, DateFolderLayout, DeviceConstraintProfile, FilenameProfile, RuleId},
     rule_scanner::{RuleFileObservation, SelectedFileKind},
@@ -74,6 +81,7 @@ fn recording_names_support_the_three_approved_date_folder_layouts() {
             &SourceId::new(),
             observation.clone(),
             None,
+            &|_| Ok(false),
         )
         .unwrap();
 
@@ -116,6 +124,7 @@ fn dji_profile_prefix_and_suffix_are_preserved_for_every_date_layout() {
             &SourceId::new(),
             observation.clone(),
             None,
+            &|_| Ok(false),
         )
         .unwrap();
 
@@ -165,6 +174,7 @@ fn recording_names_use_rule_directory_calendar_prefix_and_suffix() {
             10,
         ),
         None,
+        &|_| Ok(false),
     )
     .unwrap();
 
@@ -205,6 +215,7 @@ fn empty_destination_plans_from_metadata_without_reading_source_content() {
         &SourceId::new(),
         observation,
         None,
+        &|_| Ok(false),
     )
     .unwrap();
 
@@ -245,6 +256,7 @@ fn verified_m4a_evidence_reuses_the_calendar_name() {
             10,
         ),
         Some(&existing),
+        &|_| Ok(false),
     )
     .unwrap();
 
@@ -285,6 +297,7 @@ fn verified_m4a_evidence_reuses_its_exact_path_after_archive_rename() {
             10,
         ),
         Some(&existing),
+        &|_| Ok(false),
     )
     .unwrap();
 
@@ -330,6 +343,7 @@ fn verified_m4a_metadata_plan_does_not_read_artifact_content() {
         &SourceId::new(),
         observation,
         Some((&existing, &"a".repeat(64))),
+        &|_| Ok(false),
     )
     .unwrap();
 
@@ -357,6 +371,7 @@ fn companion_paths_hide_source_ids_and_reuse_equal_content() {
         &source_id,
         observation.clone(),
         None,
+        &|_| Ok(false),
     )
     .unwrap();
     let components = first
@@ -399,6 +414,7 @@ fn companion_paths_hide_source_ids_and_reuse_equal_content() {
         &source_id,
         observation,
         None,
+        &|_| Ok(false),
     )
     .unwrap();
     assert_eq!(reused.disposition, DestinationDisposition::Reuse);
@@ -421,6 +437,7 @@ fn companion_collision_uses_the_shortest_source_hash_suffix_without_clobbering()
         &source_id,
         observation.clone(),
         None,
+        &|_| Ok(false),
     )
     .unwrap();
     fs::create_dir_all(
@@ -444,6 +461,7 @@ fn companion_collision_uses_the_shortest_source_hash_suffix_without_clobbering()
         &source_id,
         observation,
         None,
+        &|_| Ok(false),
     )
     .unwrap();
     let digest = hash_file(&source_path).unwrap();
@@ -494,6 +512,7 @@ fn dji_prefix_and_suffix_use_the_same_rule_destination_engine() {
         &SourceId::new(),
         observation,
         None,
+        &|_| Ok(false),
     )
     .unwrap();
 
@@ -543,6 +562,7 @@ fn dji_transmitters_share_the_configured_archive_and_day_directory() {
             &SourceId::new(),
             observation,
             None,
+            &|_| Ok(false),
         )
         .unwrap();
 
@@ -580,6 +600,7 @@ fn generic_rules_keep_their_archive_directory_even_with_dji_filename_shortening(
         &SourceId::new(),
         observation,
         None,
+        &|_| Ok(false),
     )
     .unwrap();
 
@@ -587,4 +608,79 @@ fn generic_rules_keep_their_archive_directory_even_with_dji_filename_shortening(
         plan.relative_destination,
         Path::new("Zoom H1n/2026/08/260809-zoom-T01_MIC001_20260809_010203-field.wav")
     );
+}
+
+#[test]
+fn a_new_file_avoids_a_name_that_a_recording_in_another_folder_has() {
+    let source = tempdir().unwrap();
+    let destination = tempdir().unwrap();
+    fs::create_dir_all(source.path().join("RECORD/FOLDER01")).unwrap();
+    let source_path = source.path().join("RECORD/FOLDER01/ZOOM0001.WAV");
+    fs::write(&source_path, b"zoom audio").unwrap();
+    let mut observation = observed(
+        "RECORD/FOLDER01/ZOOM0001.WAV",
+        SelectedFileKind::RecordingWav,
+        10,
+    );
+    observation.modified_nanos =
+        backup_core::filesystem::modified_nanos(&fs::metadata(&source_path).unwrap()).unwrap();
+    let default = Path::new("Zoom H1n/2026/08/260810-zoom-ZOOM0001-field.wav");
+    let digest = hash_file(&source_path).unwrap().sha256;
+    let first_suffix = PathBuf::from(format!(
+        "Zoom H1n/2026/08/260810-zoom-ZOOM0001-field-{}.wav",
+        &digest[..8]
+    ));
+
+    let plan = plan_rule_file_from_metadata(
+        source.path(),
+        destination.path(),
+        &zoom_rule(),
+        &SourceId::new(),
+        observation,
+        None,
+        &|path| Ok(path == default || path == first_suffix),
+    )
+    .unwrap();
+
+    assert_eq!(plan.disposition, DestinationDisposition::Copy);
+    assert_eq!(
+        plan.relative_destination,
+        PathBuf::from(format!(
+            "Zoom H1n/2026/08/260810-zoom-ZOOM0001-field-{}.wav",
+            &digest[..12]
+        ))
+    );
+}
+
+#[test]
+fn a_file_is_missing_only_from_a_folder_that_can_be_read() {
+    let fixture = tempdir().unwrap();
+    let current = fixture.path().join("current");
+    let earlier = fixture.path().join("earlier");
+    fs::create_dir(&current).unwrap();
+    let relative = Path::new("one.m4a");
+
+    assert_eq!(
+        find_archived_copy(&current, None, relative).unwrap(),
+        ArchivedCopy::Missing
+    );
+    assert_eq!(
+        find_archived_copy(&current, Some(&earlier), relative).unwrap(),
+        ArchivedCopy::Away
+    );
+    fs::create_dir(&earlier).unwrap();
+    assert_eq!(
+        find_archived_copy(&current, Some(&earlier), relative).unwrap(),
+        ArchivedCopy::Missing
+    );
+    fs::write(earlier.join(relative), b"m4a").unwrap();
+    assert_eq!(
+        find_archived_copy(&current, Some(&earlier), relative).unwrap(),
+        ArchivedCopy::Present(earlier)
+    );
+    fs::remove_dir(&current).unwrap();
+    assert!(matches!(
+        find_archived_copy(&current, None, relative),
+        Err(CoreError::DestinationUnavailable)
+    ));
 }

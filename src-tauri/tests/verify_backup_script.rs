@@ -151,6 +151,7 @@ fn independent_verifier_checks_complete_cohort_raw_extras_and_privacy_safe_failu
         let artifact = prepare_m4a(
             &destination,
             recording,
+            &|path| ledger.relative_path_is_taken(path, Some(&recording.id)),
             &AppleAudioTools,
             &CancellationToken::default(),
             &mut |_| {},
