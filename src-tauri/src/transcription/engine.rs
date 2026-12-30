@@ -27,6 +27,8 @@ const CHUNK_SAMPLES: usize = 5 * 60 * SAMPLE_RATE;
 const CUT_RANGE_SAMPLES: usize = 15 * SAMPLE_RATE;
 /// The length of pause looked for: longer than the gaps inside a word.
 const PAUSE_SAMPLES: usize = SAMPLE_RATE / 5;
+/// The least sound taken for a word. The end of the word before it can be left over, and is less.
+const WORD_SAMPLES: usize = SAMPLE_RATE / 5;
 /// The longest rest between two windows, so a slow Mac still makes progress.
 const MAX_REST: Duration = Duration::from_secs(5);
 
@@ -318,7 +320,7 @@ impl WhisperEngine {
                     .filter(|segment| !segment.text.is_empty())
                     .filter_map(|segment| match last {
                         true => Some(segment),
-                        false => heard_before(segment, samples_to_ms(length)),
+                        false => heard_in(segment, &samples),
                     })
                     .map(|segment| Segment {
                         start_ms: segment.start_ms + offset_ms,
@@ -385,13 +387,36 @@ fn overall_percent(start: usize, length: usize, total: usize, percent: i32) -> i
     i32::try_from((start + within) * 100 / total.max(1)).unwrap_or(100)
 }
 
-/// Keeps what a chunk that ends at `end_ms` really holds. whisper.cpp pads the short rest of a
-/// chunk to 30 seconds, and a sentence that lies mostly in the padding is one it made up.
-fn heard_before(segment: Segment, end_ms: u64) -> Option<Segment> {
-    (segment.start_ms + segment.end_ms <= 2 * end_ms).then(|| Segment {
+/// Ends a sentence with the chunk it was heard in, and drops one that whisper.cpp made up.
+///
+/// It pads the rest of a chunk to 30 seconds and may put a sentence there. Real words can carry a
+/// time far past the end too, so what decides is whether the chunk has enough sound for a word.
+fn heard_in(segment: Segment, chunk: &[f32]) -> Option<Segment> {
+    let end_ms = samples_to_ms(chunk.len());
+    let mostly_in_padding = segment.start_ms + segment.end_ms > 2 * end_ms;
+    if mostly_in_padding {
+        let start = usize::try_from(segment.start_ms).ok()? * SAMPLE_RATE / 1_000;
+        // 20 dB under the average is a pause and not a voice.
+        let quiet = mean_power(chunk) / 100.0;
+        let sounding = chunk
+            .get(start..)?
+            .chunks(SAMPLE_RATE / 100)
+            .filter(|moment| mean_power(moment) > quiet)
+            .map(<[f32]>::len)
+            .sum::<usize>();
+        if sounding < WORD_SAMPLES {
+            return None;
+        }
+    }
+    Some(Segment {
         end_ms: segment.end_ms.min(end_ms),
         ..segment
     })
+}
+
+fn mean_power(samples: &[f32]) -> f64 {
+    let power = |sample: &f32| f64::from(*sample).powi(2);
+    samples.iter().map(power).sum::<f64>() / samples.len().max(1) as f64
 }
 
 fn centiseconds_to_ms(value: i64) -> u64 {
@@ -568,17 +593,38 @@ mod tests {
     }
 
     #[test]
-    fn a_sentence_made_up_for_the_padding_after_a_chunk_is_dropped() {
+    fn only_a_sentence_without_any_sound_behind_it_is_dropped() {
         let segment = |start_ms, end_ms| Segment {
             start_ms,
             end_ms,
             text: "감사합니다.".to_owned(),
         };
-        assert_eq!(heard_before(segment(295_920, 297_920), 296_200), None);
+        // Ten seconds that end in a pause with some room noise, as every cut chunk does.
+        let mut chunk = vec![0.1; 10 * SAMPLE_RATE];
+        chunk[19 * SAMPLE_RATE / 2..].fill(0.002);
+        let heard = |start_ms, end_ms| heard_in(segment(start_ms, end_ms), &chunk);
+
+        assert_eq!(heard(9_600, 11_600), None, "made up for the padding");
         assert_eq!(
-            heard_before(segment(294_000, 296_500), 296_200),
-            Some(segment(294_000, 296_200)),
-            "a real one ends with the chunk at the latest, so it never overlaps the next"
+            heard(9_370, 11_370),
+            None,
+            "only the end of a word before it"
+        );
+        assert_eq!(
+            heard(9_250, 11_250),
+            Some(segment(9_250, 10_000)),
+            "a short word"
+        );
+        assert_eq!(heard(10_000, 12_000), None, "past the end");
+        assert_eq!(
+            heard(7_000, 37_000),
+            Some(segment(7_000, 10_000)),
+            "without a closing time whisper.cpp ends real words 30 seconds later"
+        );
+        assert_eq!(
+            heard(9_600, 9_900),
+            Some(segment(9_600, 9_900)),
+            "quiet words inside the chunk are not judged"
         );
     }
 

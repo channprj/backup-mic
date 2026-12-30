@@ -78,6 +78,8 @@ pub fn serve() -> ! {
 
 fn answer(engine: &mut WhisperEngine, request: &Request) -> Result<Transcript, EngineError> {
     let mut wav = PcmWav::open(&request.wav).map_err(|_| EngineError::DecodeFailed)?;
+    // Tells the app that the file is open and may lose its name, before the model takes its time.
+    emit(&Event::Progress { percent: 0 });
     engine.transcribe(
         &mut wav,
         &request.model,

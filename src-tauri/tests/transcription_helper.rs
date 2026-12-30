@@ -215,10 +215,14 @@ fn closing_stdin_ends_the_helper_idle_or_in_the_middle_of_a_recording() {
     // The first request is answered, so the helper is known to be up before the second.
     let missing = fixture.directory.path().join("missing.bin");
     writeln!(stdin, "{}", request(&decoded, &missing)).unwrap();
-    let mut answer = String::new();
-    BufReader::new(busy.stdout.take().unwrap())
-        .read_line(&mut answer)
-        .unwrap();
+    let mut events = BufReader::new(busy.stdout.take().unwrap()).lines();
+    let mut next_event = || events.next().unwrap().unwrap();
+    let opened = next_event();
+    assert!(
+        opened.contains("progress"),
+        "the app may delete the decoded file before the model loads: {opened}"
+    );
+    let answer = next_event();
     assert!(answer.contains("model_unavailable"), "{answer}");
     let endless = fixture.endless_model();
     writeln!(stdin, "{}", request(&decoded, &endless)).unwrap();
