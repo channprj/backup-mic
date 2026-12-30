@@ -12,15 +12,17 @@ use backup_core::rule::{BackupRule, compile_rule};
 use backup_core::rule_scanner::{begin_rule_stable_scan, finish_rule_stable_scan};
 use backup_core::scanner::STABILITY_INTERVAL;
 use backup_core::source::{MountedSourceAuthority, SourceId};
-use backup_core::state::BackupPhase;
+use backup_core::state::{BackupPhase, CurrentStage};
 
 use crate::app_state::{AppState, RuleDeletionState};
 use crate::clock;
+use crate::dto::AppSnapshotDto;
 use crate::platform::macos::audio::AudioTools;
 use crate::rule_runtime::MatchedSource;
 
 use super::copying::{failed_without_run, process_prepared_source};
 use super::planning::prepare_matched_source;
+use super::progress::RunProgress;
 use super::run_log::source_not_started;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -80,6 +82,31 @@ pub fn run_matched_sources_with_adapters(
     destination_trash: &dyn TrashAdapter,
     clock: &dyn Clock,
     cancellation: &backup_core::backup::CancellationToken,
+) -> Result<Vec<SourceRunOutcome>, CoreError> {
+    run_matched_sources_observed(
+        state,
+        matched_sources,
+        audio_tools,
+        source_faults,
+        destination_trash,
+        clock,
+        cancellation,
+        &mut |_| {},
+    )
+}
+
+/// Runs the backup and hands `observer` every snapshot of its progress. The observer is called
+/// with the runtime lock held, so it must not call back into the state.
+#[allow(clippy::too_many_arguments)]
+pub fn run_matched_sources_observed(
+    state: &AppState,
+    matched_sources: &[MatchedSource],
+    audio_tools: &dyn AudioTools,
+    source_faults: &dyn SourceCopyFaults,
+    destination_trash: &dyn TrashAdapter,
+    clock: &dyn Clock,
+    cancellation: &backup_core::backup::CancellationToken,
+    observer: &mut dyn FnMut(&AppSnapshotDto),
 ) -> Result<Vec<SourceRunOutcome>, CoreError> {
     let (destination, destination_generation) = state.backup_destination_snapshot();
     {
@@ -255,8 +282,10 @@ pub fn run_matched_sources_with_adapters(
         )?;
     }
 
+    let mut progress = RunProgress::new(state, observer, &prepared);
     for source in prepared {
-        outcomes.push(process_prepared_source(
+        progress.begin_source(&source);
+        let outcome = process_prepared_source(
             state,
             source,
             &destination,
@@ -267,8 +296,15 @@ pub fn run_matched_sources_with_adapters(
             destination_trash,
             clock,
             cancellation,
-        )?);
+            &mut progress,
+        )?;
+        progress.finish_source(&outcome);
+        outcomes.push(outcome);
     }
+    // Automatic Trash reads every original again before anything moves, which takes a while.
+    let trash_follows =
+        preferences.automatic_trash && outcomes.iter().any(|outcome| outcome.deletion_ready);
+    progress.finish(trash_follows.then_some(CurrentStage::SourceRevalidation));
     outcomes.sort_by(|left, right| left.source_id.cmp(&right.source_id));
     install_rule_deletion_evidence(state, &outcomes, destination_generation);
     Ok(outcomes)

@@ -15,7 +15,7 @@ use backup_core::{
     deletion::TrashAdapter,
     error::CoreError,
     filesystem::{is_safe_relative_path, modified_nanos},
-    hash::hash_file,
+    hash::{hash_file, hash_file_checked},
     ledger::{Ledger, VerifiedRecording},
     source::SourceId,
     state::CurrentStage,
@@ -546,9 +546,32 @@ pub fn verify_published_artifact(
     tools: &dyn AudioTools,
     cancellation: &CancellationToken,
 ) -> Result<(), CoreError> {
+    verify_published_artifact_observed(
+        destination_root,
+        live_source_wav,
+        recording,
+        tools,
+        cancellation,
+        &mut |_| {},
+    )
+}
+
+pub fn verify_published_artifact_observed(
+    destination_root: &Path,
+    live_source_wav: &Path,
+    recording: &VerifiedRecording,
+    tools: &dyn AudioTools,
+    cancellation: &CancellationToken,
+    observer: &mut dyn FnMut(u64),
+) -> Result<(), CoreError> {
+    let mut on_bytes = |bytes| {
+        cancellation.check()?;
+        observer(bytes);
+        Ok(())
+    };
     cancellation.check()?;
     verify_source_metadata(live_source_wav, recording)?;
-    let source_digest = hash_file(live_source_wav)?;
+    let source_digest = hash_file_checked(live_source_wav, &mut on_bytes)?;
     verify_source_metadata(live_source_wav, recording)?;
     if source_digest.size != recording.source_size
         || source_digest.sha256 != recording.source_sha256
@@ -558,7 +581,7 @@ pub fn verify_published_artifact(
     let canonical_root =
         fs::canonicalize(destination_root).map_err(|_| CoreError::DestinationUnavailable)?;
     let artifact_path = resolve_regular(&canonical_root, &recording.artifact.relative_path)?;
-    let artifact_digest = hash_file(&artifact_path)?;
+    let artifact_digest = hash_file_checked(&artifact_path, &mut on_bytes)?;
     if artifact_digest.size != recording.artifact.byte_count
         || artifact_digest.sha256 != recording.artifact.sha256
     {

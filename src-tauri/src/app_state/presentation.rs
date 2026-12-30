@@ -3,10 +3,12 @@
 use backup_core::error::{CoreError, PublicError};
 use backup_core::initial_setup::InitialSetupMarker;
 use backup_core::source::SourceId;
-use backup_core::state::{BackupPhase, DeletionPhase, Transmitter};
+use backup_core::state::{BackupPhase, DeletionPhase, Progress, Transmitter};
 use tauri::AppHandle;
 
-use crate::dto::{AppSnapshotDto, NotificationStatusDto, SetupStateDto, SourceSnapshotDto};
+use crate::dto::{
+    AppSnapshotDto, NotificationStatusDto, ProgressDto, SetupStateDto, SourceSnapshotDto,
+};
 
 use super::{AppState, RuntimeState, publish_locked};
 
@@ -20,6 +22,7 @@ impl AppState {
         runtime.snapshot.failure_stage = runtime.snapshot.current_stage;
         runtime.snapshot.current_stage = None;
         runtime.snapshot.setting_applies_next_run = false;
+        clear_run_progress(&mut runtime.snapshot);
         publish_locked(app, &mut runtime);
     }
 
@@ -31,7 +34,7 @@ impl AppState {
         runtime.snapshot.failure_stage = None;
         runtime.snapshot.current_stage = None;
         runtime.snapshot.setting_applies_next_run = false;
-        runtime.snapshot.current_item_ordinal = None;
+        clear_run_progress(&mut runtime.snapshot);
         publish_locked(app, &mut runtime);
     }
 
@@ -115,6 +118,21 @@ impl AppState {
                         | DeletionPhase::Deleting
                 )
             })
+    }
+}
+
+/// Drops the progress of a run that ended early, so nothing keeps showing a file in progress.
+pub(crate) fn clear_run_progress(snapshot: &mut AppSnapshotDto) {
+    snapshot.overall_progress = ProgressDto::from(&Progress::default());
+    snapshot.current_item_ordinal = None;
+    for source in &mut snapshot.sources {
+        if matches!(
+            source.phase,
+            BackupPhase::Scanning | BackupPhase::Copying | BackupPhase::Verifying
+        ) {
+            source.phase = BackupPhase::Idle;
+            source.progress = ProgressDto::from(&Progress::default());
+        }
     }
 }
 

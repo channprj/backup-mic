@@ -40,7 +40,7 @@ use crate::platform::device_registry::MountedVolume;
 use crate::rule_runtime::MatchedSource;
 
 pub use operations::OperationGuard;
-pub(crate) use presentation::update_source;
+pub(crate) use presentation::{clear_run_progress, update_source};
 pub(crate) use reporting::{loggable_label, sanitize_item_name};
 
 pub const SNAPSHOT_EVENT: &str = "app-snapshot-changed";
@@ -413,6 +413,52 @@ mod tests {
                 && source.error.is_none()
         }));
         assert!(!settle_cancelled_snapshot(&mut snapshot));
+    }
+
+    #[test]
+    fn an_interrupted_run_keeps_only_what_finished_recorders_reached() {
+        let state_directory = tempdir().unwrap();
+        let destination = tempdir().unwrap();
+        let ledger = Ledger::open(state_directory.path().join("ledger.sqlite3")).unwrap();
+        let state = AppState::new(ledger, destination.path().to_path_buf(), true, false).unwrap();
+        let mut snapshot = state.snapshot();
+        let progress = |percent| ProgressDto {
+            percent,
+            copied_bytes: 42,
+            bytes_requiring_copy: 100,
+            verified_files: 1,
+            total_files: 2,
+        };
+        snapshot.overall_progress = progress(71);
+        snapshot.current_item_ordinal = Some(3);
+        for (phase, percent) in [
+            (BackupPhase::CompletedDeletionPending, 100),
+            (BackupPhase::Copying, 42),
+        ] {
+            let mut source = SourceSnapshotDto::idle(
+                SourceId::new().as_str().to_owned(),
+                "Zoom".to_owned(),
+                "ZOOM".to_owned(),
+                None,
+            );
+            source.phase = phase;
+            source.progress = progress(percent);
+            snapshot.sources.push(source);
+        }
+
+        clear_run_progress(&mut snapshot);
+
+        assert_eq!(
+            snapshot.overall_progress,
+            ProgressDto::from(&Progress::default())
+        );
+        assert_eq!(snapshot.current_item_ordinal, None);
+        assert_eq!(snapshot.sources[0].progress.percent, 100);
+        assert_eq!(snapshot.sources[1].phase, BackupPhase::Idle);
+        assert_eq!(
+            snapshot.sources[1].progress,
+            ProgressDto::from(&Progress::default())
+        );
     }
 
     #[test]

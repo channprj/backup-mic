@@ -84,16 +84,12 @@ pub struct BackupItemContext<'a> {
 pub fn progress_for_plans(plans: &[DestinationPlan]) -> Result<Progress, CoreError> {
     let bytes_requiring_copy = required_copy_bytes(plans)?;
     let total_work_units = plans.iter().try_fold(0_u64, |total, plan| {
-        let item_work = match plan.disposition {
-            DestinationDisposition::Copy => plan
-                .source
-                .size
-                .checked_mul(2)
-                .ok_or(CoreError::InvalidRequest)?,
-            DestinationDisposition::Reuse => plan.source.size,
-        };
-        total
-            .checked_add(item_work)
+        // Either way the recording passes through twice: a copy and its read-back, or a fresh hash
+        // of the original and of the backup it already has.
+        plan.source
+            .size
+            .checked_mul(2)
+            .and_then(|item_work| total.checked_add(item_work))
             .ok_or(CoreError::InvalidRequest)
     })?;
     Ok(Progress {
@@ -220,6 +216,7 @@ pub fn execute_additional_file_copy(
     source: &AdditionalFileObservation,
     destination_relative_path: &Path,
     cancellation: &CancellationToken,
+    observer: &mut dyn FnMut(u64, crate::state::CurrentStage),
 ) -> Result<VerifiedAdditionalFile, CoreError> {
     cancellation.check()?;
     if !is_safe_additional_relative_path(&source.relative_path)
@@ -245,7 +242,11 @@ pub fn execute_additional_file_copy(
     {
         return Err(CoreError::SourceChanged);
     }
-    let expected = crate::hash::hash_file(&source_path)?;
+    let expected = hash_file_checked(&source_path, |bytes| {
+        cancellation.check()?;
+        observer(bytes, crate::state::CurrentStage::Sha256Verification);
+        Ok(())
+    })?;
     if expected.size != source.size {
         return Err(CoreError::SourceChanged);
     }
@@ -271,9 +272,9 @@ pub fn execute_additional_file_copy(
             .write_all(&buffer[..read])
             .map_err(CoreError::CopyFailed)?;
         hasher.update(&buffer[..read]);
-        copied = copied
-            .checked_add(u64::try_from(read).map_err(|_| CoreError::InvalidRequest)?)
-            .ok_or(CoreError::InvalidRequest)?;
+        let read = u64::try_from(read).map_err(|_| CoreError::InvalidRequest)?;
+        copied = copied.checked_add(read).ok_or(CoreError::InvalidRequest)?;
+        observer(read, crate::state::CurrentStage::Copy);
     }
     partial
         .as_file_mut()
@@ -295,7 +296,11 @@ pub fn execute_additional_file_copy(
     {
         return Err(CoreError::SourceChanged);
     }
-    let artifact_digest = hash_file_checked(partial.path(), |_| cancellation.check())?;
+    let artifact_digest = hash_file_checked(partial.path(), |bytes| {
+        cancellation.check()?;
+        observer(bytes, crate::state::CurrentStage::Sha256Verification);
+        Ok(())
+    })?;
     if artifact_digest != expected {
         return Err(CoreError::HashMismatch);
     }
@@ -453,9 +458,11 @@ fn verify_reused(
 ) -> Result<FileDigest, CoreError> {
     checked_source_metadata(source_path, plan, faults)?;
     faults.check(CopyFaultPoint::SourceOpen)?;
-    let source_digest = hash_file_checked(source_path, |_bytes| {
+    let source_digest = hash_file_checked(source_path, |bytes| {
         cancellation.check()?;
         faults.check(CopyFaultPoint::SourceRead)?;
+        progress.record_verification(bytes);
+        observer(progress, crate::state::CurrentStage::Sha256Verification);
         Ok(())
     })?;
     faults.check(CopyFaultPoint::SourceReread)?;
@@ -972,7 +979,7 @@ mod tests {
     }
 
     #[test]
-    fn progress_counts_copy_plus_verify_but_only_verify_for_reuse() {
+    fn progress_counts_two_passes_whether_a_recording_is_copied_or_verified_again() {
         let (source, destination, _state, copy) = setup();
         let copy_progress = progress_for_plans(std::slice::from_ref(&copy)).unwrap();
         assert_eq!(copy_progress.total_work_units, copy.source.size * 2);
@@ -990,7 +997,7 @@ mod tests {
         .unwrap();
         assert_eq!(reused.disposition, DestinationDisposition::Reuse);
         let reused_progress = progress_for_plans(&[reused]).unwrap();
-        assert_eq!(reused_progress.total_work_units, copy.source.size);
+        assert_eq!(reused_progress.total_work_units, copy.source.size * 2);
         assert_eq!(reused_progress.bytes_requiring_copy, 0);
     }
 

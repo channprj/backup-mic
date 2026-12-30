@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 
 use backup_core::artifact::OutputFormat;
+use backup_core::backup::progress_for_plans;
 use backup_core::batch::{BatchItemKey, CopyBarrier};
 use backup_core::destination::{
     AdditionalFilePlan, DestinationDisposition, DestinationPlan, RuleDestinationPlan,
@@ -16,6 +17,7 @@ use backup_core::recording::{
 use backup_core::rule::BackupRule;
 use backup_core::rule_scanner::{RuleScanResult, SelectedFileKind};
 use backup_core::source::{MountedSourceAuthority, SourceId};
+use backup_core::state::Progress;
 
 use crate::app_state::AppState;
 use crate::rule_runtime::MatchedSource;
@@ -37,6 +39,8 @@ pub(super) struct PreparedSource {
     pub(super) copy_barrier: CopyBarrier,
     pub(super) required_copy_bytes: u64,
     pub(super) required_capacity_bytes: u64,
+    /// All the work ahead, with none of it done.
+    pub(super) planned: Progress,
 }
 
 pub(super) fn prepare_matched_source(
@@ -176,6 +180,12 @@ pub(super) fn prepare_matched_source(
     let required_capacity_bytes = required_copy_bytes
         .checked_add(conversion_bytes)
         .ok_or(CoreError::InvalidRequest)?;
+    let planned = planned_progress(
+        &recording_plans,
+        &companion_plans,
+        required_copy_bytes,
+        conversion_bytes,
+    )?;
     Ok(PreparedSource {
         source_id: matched.authority.source.id.clone(),
         authority: matched.authority,
@@ -187,7 +197,36 @@ pub(super) fn prepare_matched_source(
         copy_barrier: CopyBarrier::new(expected)?,
         required_copy_bytes,
         required_capacity_bytes,
+        planned,
     })
+}
+
+/// Counts work in bytes passed over: a companion is hashed, copied and read back, and a WAV that
+/// will be converted is hashed and then encoded.
+fn planned_progress(
+    recordings: &[PreparedRuleRecording],
+    companions: &[AdditionalFilePlan],
+    required_copy_bytes: u64,
+    conversion_bytes: u64,
+) -> Result<Progress, CoreError> {
+    let mut planned = progress_for_plans(
+        &recordings
+            .iter()
+            .map(|prepared| prepared.plan.clone())
+            .collect::<Vec<_>>(),
+    )?;
+    planned.bytes_requiring_copy = required_copy_bytes;
+    planned.total_files = u64::try_from(recordings.len() + companions.len())
+        .map_err(|_| CoreError::InvalidRequest)?;
+    planned.total_work_units = companions
+        .iter()
+        .map(|plan| (plan.source.size, 3_u64))
+        .chain([(conversion_bytes, 2)])
+        .try_fold(planned.total_work_units, |total, (bytes, passes)| {
+            total.checked_add(bytes.checked_mul(passes)?)
+        })
+        .ok_or(CoreError::InvalidRequest)?;
+    Ok(planned)
 }
 
 pub(super) fn destination_plan_from_rule(plan: RuleDestinationPlan) -> DestinationPlan {
