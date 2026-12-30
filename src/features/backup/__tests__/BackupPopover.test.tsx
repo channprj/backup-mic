@@ -351,15 +351,17 @@ describe("BackupPopover", () => {
     expect(new Set(shown).size).toBe(1);
   });
 
-  it("says which recorder failed while the others are still backed up", () => {
+  it("says which recorder failed and which one waits while another is backed up", () => {
     renderPopover({
       ...copying,
       sources: [
         { ...copying.sources[0], phase: "partial_failure", progress: emptyProgress },
         { ...copying.sources[0], source_id: "2nd", volume_name: "ZOOM_TEST" },
+        { ...copying.sources[0], source_id: "3rd", phase: "scanning", progress: emptyProgress },
       ],
     });
     expect(screen.getByText("DJI Mic Mini 2S · 확인 필요")).toBeInTheDocument();
+    expect(screen.getByText("DJI Mic Mini 2S · 차례를 기다리는 중")).toBeInTheDocument();
     expect(screen.queryByRole("progressbar", { name: "MIC_TX 백업 진행률" })).toBeNull();
     expect(screen.getByRole("progressbar", { name: "ZOOM_TEST 백업 진행률" })).toBeInTheDocument();
   });

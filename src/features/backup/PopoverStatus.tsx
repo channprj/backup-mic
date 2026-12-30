@@ -298,6 +298,7 @@ export function RecorderList({
               source={source}
               active={active}
               showProgress={active && takesTurns(snapshot)}
+              waiting={snapshot.current_stage !== null && source.phase === "scanning"}
               pending={pending}
               onPrepareTrash={
                 verified && !snapshot.error && source.deletion_ready ? onPrepareTrash : undefined
@@ -314,6 +315,7 @@ function RecorderRow({
   source,
   active,
   showProgress,
+  waiting,
   pending,
   onPrepareTrash,
 }: {
@@ -321,6 +323,8 @@ function RecorderRow({
   active: boolean;
   /** With one recorder the card above already counts it, so only several get their own count. */
   showProgress: boolean;
+  /** Its files were found and another recorder is being backed up first. */
+  waiting: boolean;
   pending: string | null;
   /** Given only while Rust says this recorder's originals may go to the Trash. */
   onPrepareTrash?: (sourceId: string) => Promise<void>;
@@ -336,15 +340,17 @@ function RecorderRow({
     : (retirement ??
       (failed
         ? "확인 필요"
-        : finding
-          ? "확인 중"
-          : progress.percent === 100
-            ? "검증 완료"
-            : showProgress
-              ? `${progress.percent}%`
-              : active
-                ? "백업 중"
-                : "연결됨"));
+        : waiting
+          ? "차례를 기다리는 중"
+          : finding
+            ? "확인 중"
+            : progress.percent === 100
+              ? "검증 완료"
+              : showProgress
+                ? `${progress.percent}%`
+                : active
+                  ? "백업 중"
+                  : "연결됨"));
   return (
     <Item role="listitem">
       <ItemMedia variant="icon" className={source.mounted ? undefined : "text-muted-foreground"}>
