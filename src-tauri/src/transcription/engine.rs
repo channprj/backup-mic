@@ -1,35 +1,44 @@
-//! Turning a recording into timed text: decoding to 16 kHz PCM, then running whisper.cpp.
+//! Turning decoded audio into timed text with whisper.cpp, a few minutes at a time.
 //!
-//! Both halves sit behind traits so the queue can be tested without Apple's audio tools or a
-//! multi-gigabyte model.
+//! The queue only sees [`TranscriptionEngine`], so it can be tested without Apple's audio tools
+//! or a multi-gigabyte model.
 
 use std::{
     fs::File,
-    io::{BufReader, Read, Seek as _, SeekFrom},
+    io::{self, BufReader, Read, Seek as _, SeekFrom},
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::atomic::AtomicBool,
+    time::{Duration, Instant},
 };
 
 use backup_core::{
     error::CoreError,
     transcription::{AUTO_LANGUAGE, SamplingStrategy, WhisperOptions},
 };
+use serde::{Deserialize, Serialize};
 use whisper_rs::{FullParams, WhisperContext, WhisperContextParameters};
 
-use crate::platform::macos::audio::{TRANSCRIPTION_SAMPLE_RATE_HZ, decode_for_transcription};
+use crate::platform::macos::audio::TRANSCRIPTION_SAMPLE_RATE_HZ;
+
+const SAMPLE_RATE: usize = TRANSCRIPTION_SAMPLE_RATE_HZ as usize;
+/// How much audio is in memory at once, however long the recording is.
+const CHUNK_SAMPLES: usize = 5 * 60 * SAMPLE_RATE;
+/// The end of a chunk that is searched for a pause to cut at.
+const CUT_RANGE_SAMPLES: usize = 15 * SAMPLE_RATE;
+/// The length of pause looked for: longer than the gaps inside a word.
+const PAUSE_SAMPLES: usize = SAMPLE_RATE / 5;
+/// The longest rest between two windows, so a slow Mac still makes progress.
+const MAX_REST: Duration = Duration::from_secs(5);
 
 /// One timed stretch of speech.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Segment {
     pub start_ms: u64,
     pub end_ms: u64,
     pub text: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Transcript {
     /// The language whisper.cpp transcribed in, detected or as configured.
     pub language: Option<String>,
@@ -37,7 +46,8 @@ pub struct Transcript {
 }
 
 /// Why one recording could not be transcribed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum EngineError {
     Cancelled,
     ModelUnavailable,
@@ -64,72 +74,132 @@ impl EngineError {
     }
 }
 
-/// Decodes a recording to the mono 16 kHz samples whisper.cpp takes.
-pub trait PcmDecoder: Send + Sync {
-    fn decode(&self, input: &Path) -> Result<Vec<f32>, EngineError>;
+/// Turns one recording into text.
+pub trait TranscriptionEngine: Send {
+    /// Returns the transcript and the recording's exact decoded length in milliseconds.
+    ///
+    /// `prompt` is the dictionary's hint, `progress` receives the percentage done, and setting
+    /// `cancel` stops the run.
+    fn transcribe(
+        &mut self,
+        audio_path: &Path,
+        model_path: &Path,
+        options: &WhisperOptions,
+        prompt: Option<&str>,
+        cancel: &AtomicBool,
+        progress: Box<dyn FnMut(i32) + Send>,
+    ) -> Result<(Transcript, u64), EngineError>;
+
+    /// Gives a loaded model's memory back.
+    fn unload(&mut self);
 }
 
-/// Decodes through `afconvert` into a private temporary WAV and reads it back.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct AppleDecoder;
-
-impl PcmDecoder for AppleDecoder {
-    fn decode(&self, input: &Path) -> Result<Vec<f32>, EngineError> {
-        let directory = tempfile::tempdir().map_err(|_| EngineError::DecodeFailed)?;
-        let wav = directory.path().join("transcription.wav");
-        decode_for_transcription(input, &wav, &|| false).map_err(|_| EngineError::DecodeFailed)?;
-        read_pcm16_mono(&wav).map_err(|_| EngineError::DecodeFailed)
-    }
+/// An open 16 kHz mono 16-bit PCM WAV, read one chunk at a time.
+pub struct PcmWav {
+    file: File,
+    data_start: u64,
+    samples: usize,
 }
 
-/// Reads a 16 kHz mono 16-bit PCM WAV into `[-1, 1)` samples.
-///
-/// Walks the chunk list rather than assuming a 44-byte header, because `afconvert` inserts a
-/// `FLLR` padding chunk before the data.
-pub fn read_pcm16_mono(path: &Path) -> Result<Vec<f32>, CoreError> {
-    let mut reader = BufReader::new(File::open(path).map_err(CoreError::CopyFailed)?);
-    let mut header = [0_u8; 12];
-    reader
-        .read_exact(&mut header)
-        .map_err(|_| CoreError::ArtifactInvalid)?;
-    if &header[0..4] != b"RIFF" || &header[8..12] != b"WAVE" {
-        return Err(CoreError::ArtifactInvalid);
-    }
-    let mut format_checked = false;
-    loop {
-        let mut chunk = [0_u8; 8];
+impl PcmWav {
+    /// Walks the chunk list rather than assuming a 44-byte header, because `afconvert` inserts a
+    /// `FLLR` padding chunk before the data.
+    pub fn open(path: &Path) -> Result<Self, CoreError> {
+        let file = File::open(path).map_err(CoreError::CopyFailed)?;
+        let length = file.metadata().map_err(CoreError::CopyFailed)?.len();
+        let mut reader = BufReader::new(file);
+        let mut header = [0_u8; 12];
         reader
-            .read_exact(&mut chunk)
+            .read_exact(&mut header)
             .map_err(|_| CoreError::ArtifactInvalid)?;
-        let size = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
-        match &chunk[0..4] {
-            b"fmt " => {
-                let mut format = vec![0_u8; size as usize];
-                reader
-                    .read_exact(&mut format)
-                    .map_err(|_| CoreError::ArtifactInvalid)?;
-                format_checked = is_pcm16_mono_16k(&format);
-                if !format_checked {
-                    return Err(CoreError::ArtifactInvalid);
+        if &header[0..4] != b"RIFF" || &header[8..12] != b"WAVE" {
+            return Err(CoreError::ArtifactInvalid);
+        }
+        let mut format_checked = false;
+        loop {
+            let mut chunk = [0_u8; 8];
+            reader
+                .read_exact(&mut chunk)
+                .map_err(|_| CoreError::ArtifactInvalid)?;
+            let size = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+            match &chunk[0..4] {
+                b"fmt " => {
+                    let mut format = vec![0_u8; size as usize];
+                    reader
+                        .read_exact(&mut format)
+                        .map_err(|_| CoreError::ArtifactInvalid)?;
+                    format_checked = is_pcm16_mono_16k(&format);
+                    if !format_checked {
+                        return Err(CoreError::ArtifactInvalid);
+                    }
                 }
-            }
-            b"data" if format_checked => {
-                let mut samples = Vec::with_capacity(size as usize / 2);
-                let mut bytes = [0_u8; 2];
-                let mut data = reader.take(u64::from(size));
-                while data.read_exact(&mut bytes).is_ok() {
-                    samples.push(f32::from(i16::from_le_bytes(bytes)) / 32_768.0);
+                b"data" if format_checked => {
+                    let data_start = reader
+                        .stream_position()
+                        .map_err(|_| CoreError::ArtifactInvalid)?;
+                    // A file cut short holds less than its header says; what is there still counts.
+                    let bytes = u64::from(size).min(length.saturating_sub(data_start));
+                    return Ok(Self {
+                        file: reader.into_inner(),
+                        data_start,
+                        samples: usize::try_from(bytes / 2)
+                            .map_err(|_| CoreError::ArtifactInvalid)?,
+                    });
                 }
-                return Ok(samples);
-            }
-            _ => {
-                let padded = i64::from(size) + i64::from(size % 2);
-                reader
-                    .seek(SeekFrom::Current(padded))
-                    .map_err(|_| CoreError::ArtifactInvalid)?;
+                _ => {
+                    let padded = i64::from(size) + i64::from(size % 2);
+                    reader
+                        .seek(SeekFrom::Current(padded))
+                        .map_err(|_| CoreError::ArtifactInvalid)?;
+                }
             }
         }
     }
+
+    pub const fn duration_ms(&self) -> u64 {
+        samples_to_ms(self.samples)
+    }
+
+    /// The `[-1, 1)` samples from `start` to a pause about [`CHUNK_SAMPLES`] later, so no word
+    /// is split between two chunks. What would be left over as a short last chunk is included
+    /// instead: whisper.cpp guesses badly without context.
+    fn chunk_at(&mut self, start: usize) -> io::Result<Vec<f32>> {
+        let remaining = self.samples.saturating_sub(start);
+        let last = remaining <= CHUNK_SAMPLES + CUT_RANGE_SAMPLES;
+        let count = if last { remaining } else { CHUNK_SAMPLES };
+        self.file
+            .seek(SeekFrom::Start(self.data_start + start as u64 * 2))?;
+        let mut reader = BufReader::new(&self.file);
+        let mut samples = Vec::with_capacity(count);
+        let mut bytes = [0_u8; 2];
+        for _ in 0..count {
+            reader.read_exact(&mut bytes)?;
+            samples.push(f32::from(i16::from_le_bytes(bytes)) / 32_768.0);
+        }
+        if !last {
+            samples.truncate(quietest_cut(&samples));
+        }
+        Ok(samples)
+    }
+}
+
+/// The middle of the quietest pause within the last [`CUT_RANGE_SAMPLES`].
+fn quietest_cut(samples: &[f32]) -> usize {
+    let range_start = samples.len().saturating_sub(CUT_RANGE_SAMPLES);
+    let energy = |window: &[f32]| window.iter().map(|sample| sample * sample).sum::<f32>();
+    samples[range_start..]
+        .windows(PAUSE_SAMPLES)
+        .step_by(PAUSE_SAMPLES / 2)
+        .map(energy)
+        .enumerate()
+        .min_by(|left, right| left.1.total_cmp(&right.1))
+        .map_or(samples.len(), |(index, _)| {
+            range_start + index * (PAUSE_SAMPLES / 2) + PAUSE_SAMPLES / 2
+        })
+}
+
+const fn samples_to_ms(samples: usize) -> u64 {
+    samples as u64 * 1_000 / SAMPLE_RATE as u64
 }
 
 fn is_pcm16_mono_16k(format: &[u8]) -> bool {
@@ -141,24 +211,6 @@ fn is_pcm16_mono_16k(format: &[u8]) -> bool {
     let rate = u32::from_le_bytes([format[4], format[5], format[6], format[7]]);
     let bits = u16::from_le_bytes([format[14], format[15]]);
     matches!(tag, 1 | 0xFFFE) && channels == 1 && rate == TRANSCRIPTION_SAMPLE_RATE_HZ && bits == 16
-}
-
-/// Runs a model over decoded samples.
-pub trait TranscriptionEngine: Send {
-    /// `prompt` is the dictionary's hint, `progress` receives whisper.cpp's percentage, and
-    /// `cancel` stops the run between decoder steps.
-    fn transcribe(
-        &mut self,
-        model_path: &Path,
-        options: &WhisperOptions,
-        prompt: Option<&str>,
-        samples: &[f32],
-        cancel: Arc<AtomicBool>,
-        progress: Box<dyn FnMut(i32) + Send>,
-    ) -> Result<Transcript, EngineError>;
-
-    /// Drops a loaded model, giving its memory back while the queue is idle.
-    fn unload(&mut self);
 }
 
 /// whisper.cpp through `whisper-rs`, keeping the last model loaded between recordings.
@@ -205,97 +257,141 @@ impl WhisperEngine {
             .map(|loaded| &loaded.context)
             .ok_or(EngineError::ModelUnavailable)
     }
-}
 
-impl TranscriptionEngine for WhisperEngine {
-    fn transcribe(
+    /// Transcribes `wav` chunk by chunk, reporting the percentage of the whole recording.
+    pub fn transcribe(
         &mut self,
+        wav: &mut PcmWav,
         model_path: &Path,
         options: &WhisperOptions,
         prompt: Option<&str>,
-        samples: &[f32],
-        cancel: Arc<AtomicBool>,
-        progress: Box<dyn FnMut(i32) + Send>,
+        progress: impl Fn(i32) + Copy + 'static,
     ) -> Result<Transcript, EngineError> {
-        let context = self.context_for(model_path, options)?;
-        let mut state = context
+        // One state for every chunk: it carries the text each window is conditioned on.
+        let mut state = self
+            .context_for(model_path, options)?
             .create_state()
             .map_err(|_| EngineError::ModelUnavailable)?;
-        let mut parameters = FullParams::new(match options.sampling {
-            SamplingStrategy::Greedy => whisper_rs::SamplingStrategy::Greedy {
-                best_of: i32::from(options.best_of),
-            },
-            SamplingStrategy::BeamSearch => whisper_rs::SamplingStrategy::BeamSearch {
-                beam_size: i32::from(options.beam_size),
-                patience: -1.0,
-            },
-        });
-        parameters.set_language(Some(options.language.as_str()));
-        // Translation is a separate step with a target the user picks; whisper.cpp's own mode
-        // only produces English.
-        parameters.set_translate(false);
-        parameters.set_n_threads(thread_count(options.threads));
-        parameters.set_temperature(options.temperature);
-        parameters.set_temperature_inc(options.temperature_increment);
-        parameters.set_no_speech_thold(options.no_speech_threshold);
-        parameters.set_entropy_thold(options.entropy_threshold);
-        parameters.set_logprob_thold(options.logprob_threshold);
-        parameters.set_max_len(i32::from(options.max_segment_length));
-        parameters.set_split_on_word(options.split_on_word);
-        parameters.set_suppress_blank(options.suppress_blank);
-        parameters.set_suppress_nst(options.suppress_non_speech);
-        parameters.set_no_context(!options.condition_on_previous_text);
-        // The dictionary refuses control characters, so the prompt can never hold the NUL
-        // byte `set_initial_prompt` panics on.
-        if let Some(prompt) = prompt.filter(|prompt| !prompt.contains('\0')) {
-            parameters.set_initial_prompt(prompt);
-        }
-        parameters.set_print_special(false);
-        parameters.set_print_progress(false);
-        parameters.set_print_realtime(false);
-        parameters.set_print_timestamps(false);
-        let progress: Box<dyn FnMut(i32)> = progress;
-        parameters.set_progress_callback_safe::<Option<Box<dyn FnMut(i32)>>, Box<dyn FnMut(i32)>>(
-            Some(progress),
-        );
-        // `set_abort_callback_safe` reads its user data back as the closure type it was given,
-        // but stores a boxed `dyn FnMut`; passing that boxed form keeps the two the same type.
-        let abort_flag = cancel.clone();
-        let abort: Box<dyn FnMut() -> bool> = Box::new(move || abort_flag.load(Ordering::SeqCst));
-        parameters
-            .set_abort_callback_safe::<Option<Box<dyn FnMut() -> bool>>, Box<dyn FnMut() -> bool>>(
-                Some(abort),
+        let mut language = options.language.as_str();
+        let mut segments = Vec::new();
+        let mut start = 0;
+        loop {
+            let samples = wav.chunk_at(start).map_err(|_| EngineError::DecodeFailed)?;
+            let (length, total) = (samples.len(), wav.samples);
+            let mut parameters = full_parameters(options, language, prompt);
+            let mut window_started: Option<Instant> = None;
+            let on_window: Box<dyn FnMut(i32)> = Box::new(move |percent| {
+                progress(overall_percent(start, length, total, percent));
+                // whisper.cpp calls this before every 30-second window, and a window keeps the
+                // GPU busy from end to end. Resting as long as the last one took leaves the GPU
+                // free about half of the time, so other apps can draw their frames.
+                if let Some(started) = window_started {
+                    std::thread::sleep(started.elapsed().min(MAX_REST));
+                }
+                window_started = Some(Instant::now());
+            });
+            parameters
+                .set_progress_callback_safe::<Option<Box<dyn FnMut(i32)>>, Box<dyn FnMut(i32)>>(
+                    Some(on_window),
+                );
+            state
+                .full(parameters, &samples)
+                .map_err(|_| EngineError::TranscriptionFailed)?;
+            // Detected once, so a quiet stretch later on cannot switch the language midway.
+            if language == AUTO_LANGUAGE {
+                language = whisper_rs::get_lang_str(state.full_lang_id_from_state())
+                    .unwrap_or(AUTO_LANGUAGE);
+            }
+            let offset_ms = samples_to_ms(start);
+            let last = start + length >= total;
+            segments.extend(
+                state
+                    .as_iter()
+                    .map(|segment| Segment {
+                        start_ms: centiseconds_to_ms(segment.start_timestamp()),
+                        end_ms: centiseconds_to_ms(segment.end_timestamp()),
+                        text: segment
+                            .to_str_lossy()
+                            .map(|text| text.trim().to_owned())
+                            .unwrap_or_default(),
+                    })
+                    .filter(|segment| !segment.text.is_empty())
+                    .filter_map(|segment| match last {
+                        true => Some(segment),
+                        false => heard_before(segment, samples_to_ms(length)),
+                    })
+                    .map(|segment| Segment {
+                        start_ms: segment.start_ms + offset_ms,
+                        end_ms: segment.end_ms + offset_ms,
+                        ..segment
+                    }),
             );
-
-        let result = state.full(parameters, samples);
-        if cancel.load(Ordering::SeqCst) {
-            return Err(EngineError::Cancelled);
+            if last {
+                break;
+            }
+            start += length;
         }
-        result.map_err(|_| EngineError::TranscriptionFailed)?;
-
-        let language = if options.language == AUTO_LANGUAGE {
-            whisper_rs::get_lang_str(state.full_lang_id_from_state()).map(str::to_owned)
-        } else {
-            Some(options.language.clone())
-        };
-        let segments = state
-            .as_iter()
-            .map(|segment| Segment {
-                start_ms: centiseconds_to_ms(segment.start_timestamp()),
-                end_ms: centiseconds_to_ms(segment.end_timestamp()),
-                text: segment
-                    .to_str_lossy()
-                    .map(|text| text.trim().to_owned())
-                    .unwrap_or_default(),
-            })
-            .filter(|segment| !segment.text.is_empty())
-            .collect();
-        Ok(Transcript { language, segments })
+        Ok(Transcript {
+            language: (language != AUTO_LANGUAGE).then(|| language.to_owned()),
+            segments,
+        })
     }
+}
 
-    fn unload(&mut self) {
-        self.loaded = None;
+fn full_parameters<'a>(
+    options: &WhisperOptions,
+    language: &'a str,
+    prompt: Option<&str>,
+) -> FullParams<'a, 'static> {
+    let mut parameters = FullParams::new(match options.sampling {
+        SamplingStrategy::Greedy => whisper_rs::SamplingStrategy::Greedy {
+            best_of: i32::from(options.best_of),
+        },
+        SamplingStrategy::BeamSearch => whisper_rs::SamplingStrategy::BeamSearch {
+            beam_size: i32::from(options.beam_size),
+            patience: -1.0,
+        },
+    });
+    parameters.set_language(Some(language));
+    // Translation is a separate step with a target the user picks; whisper.cpp's own mode only
+    // produces English.
+    parameters.set_translate(false);
+    parameters.set_n_threads(thread_count(options.threads));
+    parameters.set_temperature(options.temperature);
+    parameters.set_temperature_inc(options.temperature_increment);
+    parameters.set_no_speech_thold(options.no_speech_threshold);
+    parameters.set_entropy_thold(options.entropy_threshold);
+    parameters.set_logprob_thold(options.logprob_threshold);
+    parameters.set_max_len(i32::from(options.max_segment_length));
+    parameters.set_split_on_word(options.split_on_word);
+    parameters.set_suppress_blank(options.suppress_blank);
+    parameters.set_suppress_nst(options.suppress_non_speech);
+    parameters.set_no_context(!options.condition_on_previous_text);
+    // The dictionary refuses control characters, so the prompt can never hold the NUL byte
+    // `set_initial_prompt` panics on.
+    if let Some(prompt) = prompt.filter(|prompt| !prompt.contains('\0')) {
+        parameters.set_initial_prompt(prompt);
     }
+    parameters.set_print_special(false);
+    parameters.set_print_progress(false);
+    parameters.set_print_realtime(false);
+    parameters.set_print_timestamps(false);
+    parameters
+}
+
+/// How much of `total` is done when `percent` of the `length` samples from `start` are.
+fn overall_percent(start: usize, length: usize, total: usize, percent: i32) -> i32 {
+    let within = length * usize::try_from(percent.clamp(0, 100)).unwrap_or(0) / 100;
+    i32::try_from((start + within) * 100 / total.max(1)).unwrap_or(100)
+}
+
+/// Keeps what a chunk that ends at `end_ms` really holds. whisper.cpp pads the short rest of a
+/// chunk to 30 seconds, and a sentence that lies mostly in the padding is one it made up.
+fn heard_before(segment: Segment, end_ms: u64) -> Option<Segment> {
+    (segment.start_ms + segment.end_ms <= 2 * end_ms).then(|| Segment {
+        end_ms: segment.end_ms.min(end_ms),
+        ..segment
+    })
 }
 
 fn centiseconds_to_ms(value: i64) -> u64 {
@@ -364,8 +460,11 @@ mod tests {
             (b"data", samples),
         ]));
 
-        let decoded = read_pcm16_mono(file.path()).unwrap();
-        assert_eq!(decoded, [0.0, 0.5, -1.0, 32_767.0 / 32_768.0]);
+        let mut wav = PcmWav::open(file.path()).unwrap();
+        assert_eq!(
+            wav.chunk_at(0).unwrap(),
+            [0.0, 0.5, -1.0, 32_767.0 / 32_768.0]
+        );
     }
 
     #[test]
@@ -376,93 +475,111 @@ mod tests {
             format(1, 16_000, 24),
         ] {
             let file = write(&wav(&[(b"fmt ", refused), (b"data", vec![0; 4])]));
-            assert!(read_pcm16_mono(file.path()).is_err());
+            assert!(PcmWav::open(file.path()).is_err());
         }
         let file = write(&wav(&[(b"data", vec![0; 4])]));
         assert!(
-            read_pcm16_mono(file.path()).is_err(),
+            PcmWav::open(file.path()).is_err(),
             "data before any format chunk cannot be interpreted"
         );
-        assert!(read_pcm16_mono(write(b"not a wav file").path()).is_err());
+        assert!(PcmWav::open(write(b"not a wav file").path()).is_err());
     }
 
-    /// Speaks a sentence with `say`, makes it a 48 kHz stereo WAV like a two-transmitter
-    /// recording, and runs the real decoder and whisper.cpp over it. Needs a downloaded model:
-    /// `BACKUP_MIC_WHISPER_MODEL=/path/ggml-tiny.bin cargo test -p backup-mic --lib -- --ignored`.
+    /// A tone whose samples never repeat within a chunk's reach, silent in `pause`.
+    fn recording(samples: usize, pause: std::ops::Range<usize>) -> Vec<i16> {
+        (0..samples)
+            .map(|index| match pause.contains(&index) {
+                true => 0,
+                false => 1_000 + (index % 29_989) as i16,
+            })
+            .collect()
+    }
+
+    fn open(samples: &[i16]) -> PcmWav {
+        let data = samples.iter().flat_map(|sample| sample.to_le_bytes());
+        let file = write(&wav(&[
+            (b"fmt ", format(1, 16_000, 16)),
+            (b"data", data.collect()),
+        ]));
+        PcmWav::open(file.path()).unwrap()
+    }
+
+    /// Reads chunk after chunk and returns where each one starts.
+    fn chunk_starts(samples: &[i16]) -> Vec<usize> {
+        let mut wav = open(samples);
+        let mut read = Vec::new();
+        let mut starts = Vec::new();
+        while read.len() < wav.samples {
+            starts.push(read.len());
+            read.extend(wav.chunk_at(read.len()).unwrap());
+        }
+        assert_eq!(read.len(), samples.len());
+        assert!(
+            read.iter()
+                .zip(samples)
+                .all(|(read, sample)| *read == f32::from(*sample) / 32_768.0),
+            "the chunks joined together are the recording, with nothing lost or repeated"
+        );
+        starts
+    }
+
     #[test]
-    #[ignore = "needs BACKUP_MIC_WHISPER_MODEL and macOS speech synthesis"]
-    fn transcribes_synthesized_stereo_speech_and_honours_cancellation() {
-        let model = PathBuf::from(
-            std::env::var_os("BACKUP_MIC_WHISPER_MODEL").expect("BACKUP_MIC_WHISPER_MODEL"),
-        );
-        let directory = tempfile::tempdir().unwrap();
-        let speech = directory.path().join("speech.aiff");
-        let stereo = directory.path().join("stereo.wav");
-        assert!(
-            std::process::Command::new("/usr/bin/say")
-                .arg("-o")
-                .arg(&speech)
-                .arg("The backup finished and every recording was verified.")
-                .status()
-                .unwrap()
-                .success()
-        );
-        assert!(
-            std::process::Command::new("/usr/bin/afconvert")
-                .arg(&speech)
-                .args(["-o"])
-                .arg(&stereo)
-                .args(["-f", "WAVE", "-d", "LEI24@48000", "--channels", "2"])
-                .status()
-                .unwrap()
-                .success()
-        );
+    fn a_long_recording_is_cut_inside_the_pause_near_the_end_of_each_chunk() {
+        let pause = CHUNK_SAMPLES - 7 * SAMPLE_RATE..CHUNK_SAMPLES - 6 * SAMPLE_RATE;
+        let starts = chunk_starts(&recording(2 * CHUNK_SAMPLES, pause.clone()));
+        assert_eq!(starts.len(), 2);
+        assert!(pause.contains(&starts[1]), "{starts:?}");
+    }
 
-        let samples = AppleDecoder.decode(&stereo).unwrap();
-        assert!(
-            samples.len() > 16_000,
-            "a sentence lasts more than a second"
+    #[test]
+    fn short_recordings_and_short_leftovers_are_not_split() {
+        assert_eq!(chunk_starts(&recording(SAMPLE_RATE, 0..0)), [0]);
+        assert_eq!(chunk_starts(&recording(CHUNK_SAMPLES, 0..0)), [0]);
+        assert_eq!(
+            chunk_starts(&recording(CHUNK_SAMPLES + CUT_RANGE_SAMPLES, 0..0)),
+            [0]
         );
-        let options = WhisperOptions {
-            language: "en".to_owned(),
-            ..WhisperOptions::default()
+        assert_eq!(
+            chunk_starts(&recording(CHUNK_SAMPLES + CUT_RANGE_SAMPLES + 1, 0..0)).len(),
+            2
+        );
+    }
+
+    #[test]
+    fn a_recording_cut_short_keeps_the_length_it_really_has() {
+        let mut bytes = wav(&[
+            (b"fmt ", format(1, 16_000, 16)),
+            (b"data", vec![0; 4 * SAMPLE_RATE]),
+        ]);
+        bytes.truncate(bytes.len() - 2 * SAMPLE_RATE - 1);
+        let mut wav = PcmWav::open(write(&bytes).path()).unwrap();
+        assert_eq!(wav.samples, SAMPLE_RATE - 1);
+        assert_eq!(wav.chunk_at(0).unwrap().len(), SAMPLE_RATE - 1);
+    }
+
+    #[test]
+    fn progress_and_offsets_count_over_the_whole_recording() {
+        assert_eq!(overall_percent(0, 50, 200, 0), 0);
+        assert_eq!(overall_percent(0, 50, 200, 100), 25);
+        assert_eq!(overall_percent(150, 50, 200, 50), 87);
+        assert_eq!(overall_percent(150, 50, 200, 100), 100);
+        assert_eq!(samples_to_ms(CHUNK_SAMPLES), 300_000);
+        assert_eq!(open(&recording(SAMPLE_RATE / 2, 0..0)).duration_ms(), 500);
+    }
+
+    #[test]
+    fn a_sentence_made_up_for_the_padding_after_a_chunk_is_dropped() {
+        let segment = |start_ms, end_ms| Segment {
+            start_ms,
+            end_ms,
+            text: "감사합니다.".to_owned(),
         };
-        let mut engine = WhisperEngine::default();
-        let mut last_progress = 0;
-        let progress = std::sync::Arc::new(std::sync::Mutex::new(0));
-        let reported = progress.clone();
-        let transcript = engine
-            .transcribe(
-                &model,
-                &options,
-                Some("Backup Mic"),
-                &samples,
-                Arc::new(AtomicBool::new(false)),
-                Box::new(move |percent| *reported.lock().unwrap() = percent),
-            )
-            .unwrap();
-        last_progress = last_progress.max(*progress.lock().unwrap());
-        let text = transcript
-            .segments
-            .iter()
-            .map(|segment| segment.text.to_lowercase())
-            .collect::<Vec<_>>()
-            .join(" ");
-        assert!(text.contains("backup"), "{text}");
-        assert!(text.contains("verified"), "{text}");
-        assert_eq!(transcript.language.as_deref(), Some("en"));
-        assert!(transcript.segments[0].end_ms > transcript.segments[0].start_ms);
-        assert!(last_progress > 0, "whisper.cpp reports progress");
-
-        let cancelled = engine.transcribe(
-            &model,
-            &options,
-            None,
-            &samples,
-            Arc::new(AtomicBool::new(true)),
-            Box::new(|_| {}),
+        assert_eq!(heard_before(segment(295_920, 297_920), 296_200), None);
+        assert_eq!(
+            heard_before(segment(294_000, 296_500), 296_200),
+            Some(segment(294_000, 296_200)),
+            "a real one ends with the chunk at the latest, so it never overlaps the next"
         );
-        assert_eq!(cancelled.unwrap_err(), EngineError::Cancelled);
     }
 
     #[test]

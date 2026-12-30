@@ -9,10 +9,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, atomic::AtomicBool},
 };
 
 use backup_core::{
@@ -25,10 +22,8 @@ use backup_core::{
 };
 use time::{OffsetDateTime, PrimitiveDateTime, UtcOffset, format_description::well_known::Rfc3339};
 
-use crate::platform::macos::audio::TRANSCRIPTION_SAMPLE_RATE_HZ;
-
 use super::{
-    engine::{EngineError, PcmDecoder, Segment, Transcript, TranscriptionEngine},
+    engine::{EngineError, Segment, Transcript, TranscriptionEngine},
     output::{TranscriptMeta, missing_formats, write_transcript},
     timeline::{StartSource, local_modified_time, recording_start, source_label, start_from_name},
     translate::{TranslateError, Translator},
@@ -202,26 +197,19 @@ pub struct TranslationJob<'a> {
 pub fn transcribe_one(
     candidate: &Candidate,
     job: &Job<'_>,
-    decoder: &dyn PcmDecoder,
     engine: &mut dyn TranscriptionEngine,
     progress: Box<dyn FnMut(i32) + Send>,
 ) -> Result<Finished, EngineError> {
-    let samples = decoder.decode(&candidate.audio_path)?;
-    if job.cancel.load(Ordering::SeqCst) {
-        return Err(EngineError::Cancelled);
-    }
-    let mut transcript = engine.transcribe(
+    // The decoded length is exact, unlike the ledger's, and is what the modification-time
+    // fallback subtracts.
+    let (mut transcript, duration_ms) = engine.transcribe(
+        &candidate.audio_path,
         job.model_path,
         job.options,
         job.dictionary.prompt(),
-        &samples,
-        job.cancel.clone(),
+        &job.cancel,
         progress,
     )?;
-    // The decoded length is exact, unlike the ledger's, and is what the modification-time
-    // fallback subtracts.
-    let duration_ms = samples.len() as u64 * 1_000 / u64::from(TRANSCRIPTION_SAMPLE_RATE_HZ);
-    drop(samples);
     for segment in &mut transcript.segments {
         segment.text = job.dictionary.correct(&segment.text);
     }
@@ -249,7 +237,7 @@ pub fn transcribe_one(
         .translation
         .filter(|_| !candidate.missing_translations.is_empty())
     {
-        let translated = translate_transcript(&transcript, translation, job)?;
+        let translated = translate_transcript(&transcript, translation, job, engine)?;
         files_translated = write_transcript(
             job.output_root,
             &candidate.relative_path,
@@ -277,6 +265,7 @@ fn translate_transcript(
     transcript: &Transcript,
     translation: TranslationJob<'_>,
     job: &Job<'_>,
+    engine: &mut dyn TranscriptionEngine,
 ) -> Result<Transcript, EngineError> {
     let texts = transcript
         .segments
@@ -288,6 +277,8 @@ fn translate_transcript(
     {
         texts
     } else {
+        // Ollama loads a model of its own, and both at once are more than either step needs.
+        engine.unload();
         translation
             .translator
             .translate(
@@ -482,14 +473,6 @@ mod tests {
         );
     }
 
-    struct SilenceDecoder;
-
-    impl PcmDecoder for SilenceDecoder {
-        fn decode(&self, _input: &Path) -> Result<Vec<f32>, EngineError> {
-            Ok(vec![0.0; 16_000])
-        }
-    }
-
     struct ScriptedEngine {
         calls: usize,
         prompt: Option<String>,
@@ -498,28 +481,29 @@ mod tests {
     impl TranscriptionEngine for ScriptedEngine {
         fn transcribe(
             &mut self,
+            audio_path: &Path,
             _model_path: &Path,
             _options: &WhisperOptions,
             prompt: Option<&str>,
-            samples: &[f32],
-            cancel: Arc<AtomicBool>,
+            cancel: &AtomicBool,
             mut progress: Box<dyn FnMut(i32) + Send>,
-        ) -> Result<Transcript, EngineError> {
+        ) -> Result<(Transcript, u64), EngineError> {
             self.calls += 1;
             self.prompt = prompt.map(str::to_owned);
-            assert_eq!(samples.len(), 16_000);
-            if cancel.load(Ordering::SeqCst) {
+            assert!(audio_path.is_file());
+            if cancel.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(EngineError::Cancelled);
             }
             progress(100);
-            Ok(Transcript {
+            let transcript = Transcript {
                 language: Some("ko".to_owned()),
                 segments: vec![Segment {
                     start_ms: 0,
                     end_ms: 1_000,
                     text: "백업마이크 테스트".to_owned(),
                 }],
-            })
+            };
+            Ok((transcript, 1_000))
         }
 
         fn unload(&mut self) {}
@@ -562,14 +546,7 @@ mod tests {
             cancel: Arc::new(AtomicBool::new(false)),
         };
 
-        let finished = transcribe_one(
-            &candidates[0],
-            &job,
-            &SilenceDecoder,
-            &mut engine,
-            Box::new(|_| {}),
-        )
-        .unwrap();
+        let finished = transcribe_one(&candidates[0], &job, &mut engine, Box::new(|_| {})).unwrap();
 
         assert_eq!(
             finished,
@@ -628,7 +605,6 @@ mod tests {
         let finished = transcribe_one(
             &candidates[0],
             &job,
-            &SilenceDecoder,
             &mut ScriptedEngine {
                 calls: 0,
                 prompt: None,
@@ -731,7 +707,6 @@ mod tests {
         let finished = transcribe_one(
             &candidates[0],
             &job,
-            &SilenceDecoder,
             &mut ScriptedEngine {
                 calls: 0,
                 prompt: None,
@@ -808,7 +783,6 @@ mod tests {
             let result = transcribe_one(
                 &candidates[0],
                 &job,
-                &SilenceDecoder,
                 &mut ScriptedEngine {
                     calls: 0,
                     prompt: None,
@@ -863,7 +837,6 @@ mod tests {
         let result = transcribe_one(
             &candidates[0],
             &job,
-            &SilenceDecoder,
             &mut ScriptedEngine {
                 calls: 0,
                 prompt: None,
