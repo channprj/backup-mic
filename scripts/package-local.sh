@@ -12,7 +12,7 @@ fi
 expected_version="${1:-}"
 if [[ -z "$expected_version" ]]; then
   [[ -f "$PROJECT_ROOT/VERSION" && ! -L "$PROJECT_ROOT/VERSION" ]] || {
-    echo "VERSION is unavailable; run Headatever before packaging." >&2
+    echo "VERSION is unavailable; issue a version with 'sh scripts/headver2.sh bump' (see README.md) before packaging." >&2
     exit 2
   }
   expected_version="$(tr -d '\r\n' < "$PROJECT_ROOT/VERSION")"
