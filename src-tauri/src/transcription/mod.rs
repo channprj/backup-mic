@@ -21,7 +21,7 @@ mod worker;
 
 use std::{
     collections::{HashMap, HashSet},
-    fs, io,
+    fs,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -197,13 +197,22 @@ impl TranscriptionService {
         }
     }
 
-    /// Creates a folder for transcripts, unless it would be inside a backup folder that is gone.
-    pub fn create_output_folder(&self, path: &Path) -> io::Result<()> {
-        if self.settings().output_directory.is_some() {
-            fs::create_dir_all(path)
-        } else {
-            output::create_in_backup_folder(path)
-        }
+    /// Creates a folder for transcripts, unless it depends on a backup folder that cannot be used
+    /// right now. The error says why then.
+    pub fn create_output_folder(&self, path: &Path) -> Result<(), CoreError> {
+        self.check_folder(path)?;
+        output::create_output_root(path).map_err(CoreError::CopyFailed)
+    }
+
+    /// Fails with the reason when `path` depends on a backup folder that cannot be used right now.
+    fn check_folder(&self, path: &Path) -> Result<(), CoreError> {
+        self.inner.state.check_destination().or_else(|error| {
+            if depends_on_backup_folder(path, &self.inner.state.destination(), &error) {
+                Err(error)
+            } else {
+                Ok(())
+            }
+        })
     }
 
     /// The model on this Mac that transcription would load, whether or not it is there yet; none
@@ -763,6 +772,18 @@ pub(crate) fn backup_folder_changed(app: &AppHandle) {
     }
 }
 
+/// Whether `path` is out of use for `error`, the reason the backup folder cannot be used: it is in
+/// that folder, or on the disk that is not the backup disk or not there.
+fn depends_on_backup_folder(path: &Path, backup_folder: &Path, error: &CoreError) -> bool {
+    let disk = |path: &Path| {
+        path.starts_with("/Volumes")
+            .then(|| path.components().take(3).collect::<PathBuf>())
+    };
+    path.starts_with(backup_folder)
+        || matches!(error, CoreError::DestinationVolumeMissing)
+            && disk(backup_folder).is_some_and(|backup_disk| disk(path) == Some(backup_disk))
+}
+
 pub(crate) fn public_error(message_code: &str, retryable: bool) -> PublicError {
     PublicError {
         code: PublicErrorCode::Internal,
@@ -782,7 +803,7 @@ mod tests {
 
     use super::server::tests::{Fake, answer};
     use super::*;
-    use crate::platform::macos::keychain::throwaway;
+    use crate::platform::macos::{folder::FolderIdentity, keychain::throwaway};
 
     const KEY: &str = "sk-example-AAAAAAAAAAAAAAAA_-";
 
@@ -791,6 +812,14 @@ mod tests {
 
     pub(super) fn service() -> (TranscriptionService, tempfile::TempDir) {
         service_with_server_at(NOWHERE)
+    }
+
+    /// The identity of a backup folder on a disk that is not the one the tests run on.
+    pub(super) fn another_disk() -> FolderIdentity {
+        FolderIdentity {
+            volume_uuid: Some("00000000-0000-4000-8000-000000000000".to_owned()),
+            ..FolderIdentity::default()
+        }
     }
 
     fn service_with_server_at(origin: &str) -> (TranscriptionService, tempfile::TempDir) {
@@ -1038,6 +1067,76 @@ mod tests {
             })
             .unwrap();
         assert_eq!(service.output_directory(), chosen);
+    }
+
+    #[test]
+    fn a_chosen_transcript_folder_never_brings_a_missing_backup_folder_back() {
+        let (service, root) = service();
+        let backup = root.path().join("Backup Mic");
+        for chosen in [backup.join("text"), backup.clone()] {
+            service
+                .update_settings("2026-10-28T01:00:00Z", |settings| {
+                    settings.output_directory = Some(chosen.clone());
+                    Ok(())
+                })
+                .unwrap();
+            service.create_output_folder(&chosen).unwrap();
+            assert!(chosen.is_dir());
+            fs::rename(&backup, root.path().join("moved")).unwrap();
+            let refused = service.create_output_folder(&chosen).unwrap_err();
+            assert_eq!(refused.diagnostic_code(), "destination_folder_missing");
+            assert!(!backup.exists());
+            fs::rename(root.path().join("moved"), &backup).unwrap();
+        }
+
+        // The app follows the folder, but the folder the user chose is still at the old place.
+        let moved = root.path().join("moved");
+        fs::rename(&backup, &moved).unwrap();
+        service.inner.state.runtime.lock().destination = moved;
+        let text = backup.join("text");
+        assert!(service.create_output_folder(&text).is_err());
+        assert!(!backup.exists());
+    }
+
+    #[test]
+    fn the_transcript_folder_says_what_is_wrong_with_the_backup_folder() {
+        let (service, root) = service();
+        let reason = || {
+            let created = service.create_output_folder(&service.output_directory());
+            created.map_err(|error| error.diagnostic_code())
+        };
+        service.inner.state.runtime.lock().destination_identity = Some(another_disk());
+        assert_eq!(reason(), Err("destination_volume_missing"));
+        fs::remove_dir(root.path().join("Backup Mic")).unwrap();
+        assert_eq!(reason(), Err("destination_volume_missing"));
+        service.inner.state.runtime.lock().destination_identity = None;
+        assert_eq!(reason(), Err("destination_folder_missing"));
+        fs::create_dir(root.path().join("Backup Mic")).unwrap();
+        assert_eq!(reason(), Ok(()));
+    }
+
+    #[test]
+    fn another_disk_at_the_backup_disks_place_is_left_alone_everywhere() {
+        let depends = |path: &str, error: &CoreError| {
+            depends_on_backup_folder(Path::new(path), Path::new("/Volumes/Disk/Backup"), error)
+        };
+        let (volume, folder) = (
+            &CoreError::DestinationVolumeMissing,
+            &CoreError::DestinationFolderMissing,
+        );
+        assert!(depends("/Volumes/Disk/Backup/a.m4a", volume));
+        assert!(depends("/Volumes/Disk/Backup/a.m4a", folder));
+        assert!(depends("/Volumes/Disk/Earlier", volume));
+        assert!(!depends("/Volumes/Disk/Earlier", folder));
+        for elsewhere in ["/Volumes/Disk 1/Earlier", "/Earlier", "/Volumes"] {
+            assert!(!depends(elsewhere, volume), "{elsewhere}");
+        }
+        let at_home = Path::new("/Backup");
+        assert!(!depends_on_backup_folder(
+            Path::new("/Earlier"),
+            at_home,
+            volume
+        ));
     }
 
     #[test]

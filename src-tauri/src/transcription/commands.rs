@@ -420,18 +420,17 @@ pub async fn open_transcription_folder(
     let path = service.folder(folder);
     let created = match folder {
         TranscriptionFolder::Output => service.create_output_folder(&path),
-        TranscriptionFolder::Models => std::fs::create_dir_all(&path),
+        TranscriptionFolder::Models => {
+            std::fs::create_dir_all(&path).map_err(CoreError::CopyFailed)
+        }
     };
-    created.map_err(|_| {
-        let backup_folder_is_gone = folder == TranscriptionFolder::Output
-            && service.settings().output_directory.is_none()
-            && !service.app_state().destination().is_dir();
+    created.map_err(|error| {
         adapter(
             service.inner(),
             operation,
             "folder_create",
-            if backup_folder_is_gone {
-                "destination_folder_missing"
+            if error.is_unusable_destination() {
+                error.diagnostic_code()
             } else {
                 "open_folder_failed"
             },
