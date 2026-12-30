@@ -28,6 +28,47 @@ pub struct DeviceOrchestrator {
     thread: Option<JoinHandle<()>>,
 }
 
+/// A backup that should start, kept until it does.
+#[derive(Debug, Default)]
+struct BackupIntent {
+    trigger: Option<BackupTrigger>,
+    waits_for_storage: bool,
+}
+
+impl BackupIntent {
+    /// The first reason stays the one the run is logged with.
+    fn request(&mut self, trigger: BackupTrigger) {
+        self.trigger.get_or_insert(trigger);
+    }
+
+    /// What to start now. A start the backup folder refused is not tried again until the folder
+    /// can be used, so the failure is reported once.
+    fn due(&self, storage_is_usable: bool) -> Option<BackupTrigger> {
+        self.trigger
+            .filter(|_| storage_is_usable || !self.waits_for_storage)
+    }
+
+    /// Returns whether `result` is a failure to report.
+    fn settle(&mut self, result: &Result<(), CoreError>) -> bool {
+        self.waits_for_storage = false;
+        match result {
+            Err(CoreError::Busy) => false,
+            Ok(()) | Err(CoreError::DeviceRemoved) => {
+                self.trigger = None;
+                false
+            }
+            Err(error) if error.is_unusable_destination() => {
+                self.waits_for_storage = true;
+                true
+            }
+            Err(_) => {
+                self.trigger = None;
+                true
+            }
+        }
+    }
+}
+
 impl DeviceOrchestrator {
     pub fn start(app: AppHandle, state: AppState, startup: StartupRecord) -> Result<Self, String> {
         let (sender, receiver) = mpsc::channel();
@@ -38,18 +79,19 @@ impl DeviceOrchestrator {
             .name("backup-mic-device-events".to_owned())
             .spawn(move || {
                 startup.write(&state);
+                state.refresh_storage(&app);
+                let mut storage_due = Instant::now() + state.storage_interval();
                 let mut registry = DeviceRegistry::default();
                 let mut scheduler = RescanScheduler::new(state.rescan_interval());
-                let mut backup_pending = false;
-                let mut pending_trigger = None;
+                let mut intent = BackupIntent::default();
                 while !thread_stop.load(Ordering::SeqCst) {
                     // Device events arrive at once; the timeout only paces the rescans.
                     match receiver.recv_timeout(std::time::Duration::from_secs(1)) {
                         Ok(event) => {
+                            storage_due = Instant::now();
                             for lifecycle in registry.apply(event) {
                                 if state.handle_lifecycle(&app, lifecycle).is_some() {
-                                    backup_pending = true;
-                                    pending_trigger.get_or_insert(BackupTrigger::DeviceDetected);
+                                    intent.request(BackupTrigger::DeviceDetected);
                                 }
                             }
                         }
@@ -69,6 +111,13 @@ impl DeviceOrchestrator {
                         }
                     }
                     let now = Instant::now();
+                    if now >= storage_due {
+                        state.refresh_storage(&app);
+                        storage_due = now + state.storage_interval();
+                    }
+                    if state.take_storage_recovery() && state.automatic_backup_enabled() {
+                        intent.request(BackupTrigger::DestinationAvailable);
+                    }
                     scheduler.set_interval(state.rescan_interval(), now);
                     let matched_sources = state.matched_sources();
                     for source_id in scheduler.mounted_sources() {
@@ -114,8 +163,7 @@ impl DeviceOrchestrator {
                                     ),
                                     RescanDecision::RequestBackup | RescanDecision::KeepPending
                                 ) {
-                                    backup_pending = true;
-                                    pending_trigger.get_or_insert(BackupTrigger::SourceChanged);
+                                    intent.request(BackupTrigger::SourceChanged);
                                 }
                             }
                             Err(error) => {
@@ -132,50 +180,44 @@ impl DeviceOrchestrator {
                             }
                         }
                     }
-                    if matched_sources
+                    let is_manual = matched_sources
                         .keys()
-                        .any(|source_id| state.manual_backup_should_start_for(source_id))
-                    {
-                        backup_pending = true;
+                        .any(|source_id| state.manual_backup_should_start_for(source_id));
+                    if is_manual {
+                        intent.request(BackupTrigger::Manual);
                     }
                     if matched_sources.is_empty() {
-                        backup_pending = false;
-                        pending_trigger = None;
+                        intent = BackupIntent::default();
                     }
-                    if backup_pending {
-                        let trigger = if matched_sources
-                            .keys()
-                            .any(|source_id| state.manual_backup_should_start_for(source_id))
-                        {
-                            BackupTrigger::Manual
-                        } else {
-                            pending_trigger.unwrap_or(BackupTrigger::DeviceDetected)
-                        };
-                        match start_backup(app.clone(), state.clone(), trigger) {
-                            Ok(()) => {
-                                scheduler.mark_backup_started();
-                                backup_pending = false;
-                                pending_trigger = None;
-                            }
-                            Err(CoreError::Busy) => {}
-                            Err(CoreError::DeviceRemoved) => {
-                                backup_pending = false;
-                                pending_trigger = None;
-                            }
-                            Err(error) => {
-                                state.report_failure(
-                                    "automatic_backup",
-                                    "operation_start",
-                                    &error,
-                                    None,
-                                    None,
-                                );
-                                state.set_error(&app, error, None);
-                                scheduler.mark_backup_started();
-                                backup_pending = false;
-                                pending_trigger = None;
+                    let Some(trigger) = intent.due(state.storage_is_usable()) else {
+                        continue;
+                    };
+                    let trigger = if is_manual {
+                        BackupTrigger::Manual
+                    } else {
+                        trigger
+                    };
+                    let result = start_backup(app.clone(), state.clone(), trigger);
+                    let is_failure = intent.settle(&result);
+                    match result {
+                        Ok(()) => scheduler.mark_backup_started(),
+                        Err(error) if is_failure => {
+                            let waits_for_storage = error.is_unusable_destination();
+                            state.report_failure(
+                                "automatic_backup",
+                                "operation_start",
+                                &error,
+                                None,
+                                None,
+                            );
+                            state.set_error(&app, error, None);
+                            scheduler.mark_backup_started();
+                            if waits_for_storage {
+                                state.refresh_storage(&app);
+                                storage_due = now + state.storage_interval();
                             }
                         }
+                        Err(_) => {}
                     }
                 }
             })
@@ -197,5 +239,36 @@ impl Drop for DeviceOrchestrator {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_backup_waits_for_its_folder_and_starts_when_the_folder_is_back() {
+        let mut intent = BackupIntent::default();
+        assert_eq!(intent.due(true), None);
+        intent.request(BackupTrigger::DeviceDetected);
+        intent.request(BackupTrigger::DestinationAvailable);
+        assert_eq!(intent.due(false), Some(BackupTrigger::DeviceDetected));
+
+        assert!(intent.settle(&Err(CoreError::DestinationVolumeMissing)));
+        assert_eq!(intent.due(false), None);
+        assert_eq!(intent.due(true), Some(BackupTrigger::DeviceDetected));
+
+        assert!(!intent.settle(&Err(CoreError::Busy)));
+        assert_eq!(intent.due(true), Some(BackupTrigger::DeviceDetected));
+        assert!(!intent.settle(&Ok(())));
+        assert_eq!(intent.due(true), None);
+    }
+
+    #[test]
+    fn a_backup_that_cannot_start_for_another_reason_is_reported_and_dropped() {
+        let mut intent = BackupIntent::default();
+        intent.request(BackupTrigger::SourceChanged);
+        assert!(intent.settle(&Err(CoreError::InvalidRequest)));
+        assert_eq!(intent.due(true), None);
     }
 }
