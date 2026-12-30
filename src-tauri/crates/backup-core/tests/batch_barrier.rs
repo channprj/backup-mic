@@ -77,3 +77,30 @@ fn an_empty_batch_is_valid_and_needs_no_conversion_work() {
     let barrier = CopyBarrier::new(BTreeSet::new()).unwrap();
     assert!(barrier.conversion_allowed());
 }
+
+#[test]
+fn an_item_whose_folder_left_neither_blocks_the_others_nor_counts_as_verified() {
+    let kept = recording("TX01", "kept.wav");
+    let away = recording("TX01", "away.wav");
+    let failed = recording("TX01", "failed.wav");
+    let mut barrier =
+        CopyBarrier::new(BTreeSet::from([kept.clone(), away.clone(), failed.clone()])).unwrap();
+
+    barrier.record_verified(&kept).unwrap();
+    barrier.record_away(&away).unwrap();
+    assert!(!barrier.conversion_allowed());
+    barrier.record_failed(&failed).unwrap();
+    for settled in [&kept, &away, &failed] {
+        assert!(matches!(
+            barrier.record_away(settled),
+            Err(CoreError::InvalidRequest)
+        ));
+    }
+    assert!(!barrier.conversion_allowed());
+    assert_eq!(barrier.verified_count(), 1);
+
+    let mut barrier = CopyBarrier::new(BTreeSet::from([kept.clone(), away.clone()])).unwrap();
+    barrier.record_verified(&kept).unwrap();
+    barrier.record_away(&away).unwrap();
+    assert!(barrier.conversion_allowed());
+}

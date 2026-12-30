@@ -14,10 +14,10 @@ use backup_core::deletion::{
     AdditionalDeletionCandidate, CompleteRuleDeletionSnapshot, DeletionCandidate,
     RuleSessionDeletionCandidate, TrashAdapter,
 };
-use backup_core::destination::{ArchivedCopy, DestinationDisposition};
+use backup_core::destination::{ArchivedCopy, DestinationDisposition, find_archived_copy};
 use backup_core::error::CoreError;
 use backup_core::rule_scanner::SelectedFileKind;
-use backup_core::source::SourceId;
+use backup_core::source::{MountedSourceAuthority, SourceId};
 use backup_core::state::{BackupPhase, CurrentStage};
 use uuid::Uuid;
 
@@ -30,8 +30,9 @@ use crate::clock;
 use crate::platform::macos::audio::AudioTools;
 
 use super::pipeline::{
-    CompletedRuleDeletionEvidence, ScopedCopyFaults, SourceCopyFaults, SourceRunOutcome,
-    revalidate_run_context, settle_source_failure, source_failure_is_process_wide,
+    CompletedRuleDeletionEvidence, DEVICE_REMOVAL_GRACE_STEP, DEVICE_REMOVAL_GRACE_STEPS,
+    ScopedCopyFaults, SourceCopyFaults, SourceRunOutcome, revalidate_run_context,
+    settle_source_failure, source_authority_is_available, source_failure_is_process_wide,
 };
 use super::planning::{PreparedSource, find_convertible_wav};
 use super::progress::RunProgress;
@@ -184,12 +185,25 @@ pub(super) fn process_prepared_source(
                 })
             })
         {
-            source
-                .copy_barrier
-                .record_failed(&BatchItemKey::Additional {
-                    source_id: source.source_id.clone(),
-                    relative_path: plan.source.relative_path.clone(),
-                })?;
+            let item = BatchItemKey::Additional {
+                source_id: source.source_id.clone(),
+                relative_path: plan.source.relative_path.clone(),
+            };
+            if let Some(existing) = &prepared.existing
+                && earlier_folder_left(
+                    state,
+                    &source.authority,
+                    destination,
+                    existing.archive_root.as_deref(),
+                    &existing.artifact_relative_path,
+                    &error,
+                    clock,
+                )
+            {
+                source.copy_barrier.record_away(&item)?;
+                continue;
+            }
+            source.copy_barrier.record_failed(&item)?;
             return finish_source_failure(state, clock, &log, source, run_id, error);
         }
         if copies {
@@ -292,12 +306,25 @@ pub(super) fn process_prepared_source(
             })
         };
         if let Err(error) = verified {
-            source
-                .copy_barrier
-                .record_failed(&BatchItemKey::Recording {
-                    source_id: source.source_id.clone(),
-                    relative_path: prepared.plan.source.relative_path.clone(),
-                })?;
+            let item = BatchItemKey::Recording {
+                source_id: source.source_id.clone(),
+                relative_path: prepared.plan.source.relative_path.clone(),
+            };
+            if let Some(existing) = &prepared.existing
+                && earlier_folder_left(
+                    state,
+                    &source.authority,
+                    destination,
+                    archive_root,
+                    &existing.artifact.relative_path,
+                    &error,
+                    clock,
+                )
+            {
+                source.copy_barrier.record_away(&item)?;
+                continue;
+            }
+            source.copy_barrier.record_failed(&item)?;
             return finish_source_failure(state, clock, &log, source, run_id, error);
         }
         if copies {
@@ -525,6 +552,39 @@ pub(super) fn process_prepared_source(
         error: None,
         deletion_evidence,
     })
+}
+
+/// Whether reading a copy again failed because the earlier backup folder it is in is away now. The
+/// file then stays as it is, as one that was away before the run does. A pulled disk fails the read
+/// a moment before its folder is gone, like a recorder.
+fn earlier_folder_left(
+    state: &AppState,
+    authority: &MountedSourceAuthority,
+    destination: &std::path::Path,
+    archive_root: Option<&std::path::Path>,
+    relative_path: &std::path::Path,
+    error: &CoreError,
+    clock: &dyn Clock,
+) -> bool {
+    if archive_root.is_none()
+        || !matches!(
+            error,
+            CoreError::CopyFailed(_)
+                | CoreError::DestinationUnavailable
+                | CoreError::AudioToolFailed
+                | CoreError::ArtifactInvalid
+        )
+    {
+        return false;
+    }
+    for _ in 0..DEVICE_REMOVAL_GRACE_STEPS {
+        match find_archived_copy(destination, archive_root, relative_path) {
+            Ok(ArchivedCopy::Away) => return source_authority_is_available(state, authority),
+            Ok(ArchivedCopy::Present(_)) => clock.sleep(DEVICE_REMOVAL_GRACE_STEP),
+            Ok(ArchivedCopy::Missing) | Err(_) => return false,
+        }
+    }
+    false
 }
 
 pub(super) fn finish_source_failure(

@@ -193,11 +193,15 @@ impl Fixture {
     }
 
     fn run(&self) -> Result<SourceRunOutcome, CoreError> {
+        self.run_with(&NoSourceCopyFaults)
+    }
+
+    fn run_with(&self, faults: &dyn SourceCopyFaults) -> Result<SourceRunOutcome, CoreError> {
         run_matched_sources_with_adapters(
             &self.state,
             std::slice::from_ref(&self.source),
             &FakeAudioTools,
-            &NoSourceCopyFaults,
+            faults,
             &RemovingTrash,
             &InstantClock,
             &CancellationToken::default(),
@@ -626,18 +630,10 @@ impl SourceCopyFaults for FolderLeavesDuringCopy {
 fn a_folder_that_leaves_during_a_copy_is_the_reason_the_run_gives() {
     let fixture = Fixture::new();
 
-    let result = run_matched_sources_with_adapters(
-        &fixture.state,
-        std::slice::from_ref(&fixture.source),
-        &FakeAudioTools,
-        &FolderLeavesDuringCopy {
-            from: fixture.folder("first"),
-            to: fixture.folder("away"),
-        },
-        &RemovingTrash,
-        &InstantClock,
-        &CancellationToken::default(),
-    );
+    let result = fixture.run_with(&FolderLeavesDuringCopy {
+        from: fixture.folder("first"),
+        to: fixture.folder("away"),
+    });
 
     assert!(matches!(result, Err(CoreError::DestinationFolderMissing)));
     assert!(!fixture.folder("first").exists());
@@ -646,6 +642,69 @@ fn a_folder_that_leaves_during_a_copy_is_the_reason_the_run_gives() {
     fs::rename(fixture.folder("away"), fixture.folder("first")).unwrap();
     assert!(fixture.back_up().deletion_ready);
     assert_eq!(fixture.files_in("first").len(), 2);
+}
+
+/// Makes an earlier folder refuse to be read while its copies are read again, as a pulled disk does.
+struct FolderIsAwayDuringRun(PathBuf);
+
+impl SourceCopyFaults for FolderIsAwayDuringRun {
+    fn check(&self, _source_id: &SourceId, point: CopyFaultPoint) -> Result<(), CoreError> {
+        if point == CopyFaultPoint::SourceOpen {
+            fs::set_permissions(&self.0, fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn an_earlier_folder_that_leaves_during_a_run_costs_only_its_own_recordings() {
+    for note_is_read_first in [true, false] {
+        let fixture = Fixture::new().keep_wav();
+        let recorder = fixture.root.path().join("recorder/RECORD/FOLDER01");
+        if !note_is_read_first {
+            fs::remove_file(recorder.join("REC0001.txt")).unwrap();
+        }
+        fixture.back_up();
+        fixture.switch_to("second");
+        let before = fixture.recordings();
+        write_pcm_wav(&recorder.join("REC0002.wav"), 23);
+
+        let outcome = fixture
+            .run_with(&FolderIsAwayDuringRun(fixture.folder("first")))
+            .unwrap();
+
+        assert_eq!(outcome.error, None);
+        assert!(!outcome.deletion_ready);
+        assert_eq!(outcome.verified_files, 1);
+        assert_eq!(fixture.files_in("second").len(), 1);
+        assert!(fixture.recordings().contains(&before[0]));
+
+        fixture.set_mode("first", 0o700);
+        fixture.back_up();
+        assert_eq!(fixture.files_in("second").len(), 1);
+    }
+}
+
+#[test]
+fn a_cancelled_run_stops_even_when_an_earlier_folder_left() {
+    struct CancelledWithoutTheFolder(FolderIsAwayDuringRun);
+
+    impl SourceCopyFaults for CancelledWithoutTheFolder {
+        fn check(&self, source_id: &SourceId, point: CopyFaultPoint) -> Result<(), CoreError> {
+            self.0.check(source_id, point)?;
+            Err(CoreError::Cancelled)
+        }
+    }
+
+    let fixture = Fixture::new();
+    fixture.back_up();
+    fixture.switch_to("second");
+    let result = fixture.run_with(&CancelledWithoutTheFolder(FolderIsAwayDuringRun(
+        fixture.folder("first"),
+    )));
+    fixture.set_mode("first", 0o700);
+
+    assert!(matches!(result, Err(CoreError::Cancelled)));
 }
 
 fn copy_tree(from: &Path, to: &Path) {
