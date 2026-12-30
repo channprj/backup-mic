@@ -257,7 +257,7 @@ describe("BackupPopover", () => {
 
   it("shows accessible overall and per-recorder copy progress", () => {
     renderPopover(copying);
-    expect(screen.getByText("WAV 파일을 복사하는 중")).toBeInTheDocument();
+    expect(screen.getByText("녹음을 복사하고 확인하는 중")).toBeInTheDocument();
     expect(screen.getByText("완료될 때까지 녹음기를 연결해 두세요.")).toBeInTheDocument();
     expect(screen.getByText("50 MB / 100 MB")).toBeInTheDocument();
     expect(screen.queryByText("원본은 그대로 유지됩니다")).not.toBeInTheDocument();
@@ -268,9 +268,31 @@ describe("BackupPopover", () => {
     expect(screen.getByText("MIC_TX")).toBeInTheDocument();
     expect(screen.getByRole("status", { name: "1개 녹음기 연결됨" })).toBeInTheDocument();
     expect(screen.getByLabelText("백업 단계")).toHaveTextContent(
-      /^전체 WAV 복사WAV 검증128kbps M4A 변환전체 M4A 검증$/,
+      /^전체 WAV 복사와 검증128kbps M4A 변환과 검증$/,
     );
-    expect(screen.getByText("전체 WAV 복사")).toHaveAttribute("aria-current", "step");
+  });
+
+  it.each([
+    ["copy", "source_verification", "전체 WAV 복사와 검증"],
+    ["conversion", "artifact_verification", "128kbps M4A 변환과 검증"],
+  ] as const)("keeps the title and step still while files alternate %s and %s", (work, check, step) => {
+    const shown = [work, check].map((current_stage) => {
+      const { unmount } = renderPopover({ ...copying, current_stage });
+      expect(screen.getByText(step)).toHaveAttribute("aria-current", "step");
+      const text = document.body.textContent;
+      unmount();
+      return text;
+    });
+    expect(shown[0]).toBe(shown[1]);
+  });
+
+  it("keeps counting when a recorder is plugged in during a backup", () => {
+    renderPopover({ ...copying, phase: "detecting", current_stage: "conversion" });
+    expect(screen.getByText("M4A로 변환하고 확인하는 중")).toBeInTheDocument();
+    expect(screen.getByRole("progressbar", { name: "전체 백업 진행률" })).toHaveAttribute(
+      "aria-valuenow",
+      "42",
+    );
   });
 
   it("lists only the steps the current settings will run", () => {
@@ -280,7 +302,7 @@ describe("BackupPopover", () => {
 
     // Originals only leave the recorder once their M4A is verified.
     renderPopover({ ...copying, artifact_format: "wav", retirement_mode: "automatic" });
-    expect(screen.getByLabelText("백업 단계")).toHaveTextContent(/^전체 WAV 복사WAV 검증$/);
+    expect(screen.getByLabelText("백업 단계")).toHaveTextContent(/^전체 WAV 복사와 검증$/);
   });
 
   it("counts a single recorder once, and shows no count while files are being found", () => {

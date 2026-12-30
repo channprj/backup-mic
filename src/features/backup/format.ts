@@ -43,14 +43,21 @@ export function activeTitle(snapshot: AppSnapshot) {
   if (isWaitingForDevice(snapshot)) return "녹음기 연결을 기다리는 중";
   if (snapshot.phase === "scanning") return "백업할 파일을 찾는 중";
   if (snapshot.phase === "checking_capacity") return "저장 공간을 확인하는 중";
-  if (snapshot.current_stage === "copy") return "WAV 파일을 복사하는 중";
-  if (snapshot.current_stage === "source_verification") return "복사한 WAV를 확인하는 중";
-  if (snapshot.current_stage === "conversion") return "M4A로 변환하는 중";
-  if (snapshot.current_stage === "artifact_verification") return "변환한 M4A를 확인하는 중";
-  if (snapshot.current_stage === "source_revalidation") return "원본을 다시 확인하는 중";
-  if (snapshot.current_stage === "trash") return "원본을 휴지통으로 옮기는 중";
-  if (snapshot.phase === "detecting") return "녹음기를 확인하는 중";
-  return "백업을 준비하는 중";
+  switch (snapshot.current_stage) {
+    // These two take turns for every file, so they share a title that stays still.
+    case "copy":
+    case "source_verification":
+      return "녹음을 복사하고 확인하는 중";
+    case "conversion":
+    case "artifact_verification":
+      return "M4A로 변환하고 확인하는 중";
+    case "source_revalidation":
+      return "원본을 다시 확인하는 중";
+    case "trash":
+      return "원본을 휴지통으로 옮기는 중";
+    case null:
+      return snapshot.phase === "detecting" ? "녹음기를 확인하는 중" : "백업을 준비하는 중";
+  }
 }
 
 const activityMessages: Record<string, string> = {

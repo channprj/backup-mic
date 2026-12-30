@@ -50,7 +50,8 @@ const findingPhases: ReadonlyArray<AppSnapshot["phase"]> = [
 export function ActiveStatus({ snapshot }: { snapshot: AppSnapshot }) {
   const progress = snapshot.overall_progress;
   const waitingForDevice = isWaitingForDevice(snapshot);
-  const findingFiles = findingPhases.includes(snapshot.phase);
+  // A recorder plugged in halfway changes the phase, but a stage means files are being worked on.
+  const findingFiles = snapshot.current_stage === null && findingPhases.includes(snapshot.phase);
   return (
     <Card className={enter}>
       <CardHeader>
@@ -95,40 +96,44 @@ export function ActiveStatus({ snapshot }: { snapshot: AppSnapshot }) {
   );
 }
 
-const backupStages = [
-  ["copy", "전체 WAV 복사"],
-  ["source_verification", "WAV 검증"],
-  ["conversion", "128kbps M4A 변환"],
-  ["artifact_verification", "전체 M4A 검증"],
-  ["source_revalidation", "원본 재검증"],
-  ["trash", "휴지통 이동"],
-] as const;
+type Stage = NonNullable<AppSnapshot["current_stage"]>;
 
-const conversionStages = new Set<string>(["conversion", "artifact_verification"]);
-const retirementStages = new Set<string>(["source_revalidation", "trash"]);
+/** Every file is checked right after it is copied or converted, so those stages take turns for
+ * each file. As steps of their own they would keep completing and starting over. */
+const copySteps: ReadonlyArray<[string, ReadonlyArray<Stage>]> = [
+  ["전체 WAV 복사와 검증", ["copy", "source_verification"]],
+];
+const conversionSteps: typeof copySteps = [
+  ["128kbps M4A 변환과 검증", ["conversion", "artifact_verification"]],
+];
+const retirementSteps: typeof copySteps = [
+  ["원본 재검증", ["source_revalidation"]],
+  ["휴지통 이동", ["trash"]],
+];
 
 /** The steps this run will take; steps the settings leave out are not listed. */
 export function StageSequence({ snapshot }: { snapshot: AppSnapshot }) {
   const visibleStage = snapshot.current_stage ?? snapshot.failure_stage;
-  const stages = backupStages.filter(
-    ([stage]) =>
-      (!conversionStages.has(stage) ||
-        snapshot.artifact_format === "m4a" ||
-        stage === visibleStage) &&
-      (!retirementStages.has(stage) ||
-        (snapshot.retirement_mode === "automatic" && snapshot.artifact_format === "m4a") ||
-        retirementStages.has(visibleStage ?? "")),
-  );
-  const activeIndex = stages.findIndex(([stage]) => stage === visibleStage);
+  const visibleIn = (steps: typeof copySteps) =>
+    steps.some(([, stages]) => stages.some((stage) => stage === visibleStage));
+  const converts = snapshot.artifact_format === "m4a";
+  const steps = [
+    ...copySteps,
+    ...(converts || visibleIn(conversionSteps) ? conversionSteps : []),
+    ...((converts && snapshot.retirement_mode === "automatic") || visibleIn(retirementSteps)
+      ? retirementSteps
+      : []),
+  ];
+  const activeIndex = steps.findIndex((step) => visibleIn([step]));
   return (
     <ol className="flex flex-col gap-1.5" aria-label="백업 단계">
-      {stages.map(([stage, label], index) => {
-        const failed = snapshot.failure_stage === stage;
+      {steps.map(([label, stages], index) => {
+        const failed = stages.some((stage) => stage === snapshot.failure_stage);
         const current = activeIndex === index;
         const complete = activeIndex > index;
         return (
           <li
-            key={stage}
+            key={label}
             className={cn(
               "flex items-center gap-2 transition-colors duration-200",
               failed
