@@ -9,12 +9,15 @@ use backup_core::deletion::{DeletionOutcome, ProposalInvalidation};
 use backup_core::error::{CoreError, PublicError};
 use backup_core::events::{ActivityEntry, ActivitySeverity};
 use backup_core::source::SourceId;
-use backup_core::state::{BackupPhase, DeletionPhase};
-use tauri::{AppHandle, Manager as _};
+use backup_core::state::{BackupPhase, DeletionPhase, Progress};
+use tauri::{AppHandle, Emitter as _, Manager as _};
 use tauri_plugin_notification::NotificationExt;
 use time::OffsetDateTime;
 
-use crate::app_state::{AppState, OperationGuard, loggable_label, publish_locked, update_source};
+use crate::app_state::{
+    AppState, OperationGuard, SNAPSHOT_EVENT, clear_run_progress, loggable_label, publish_locked,
+    update_source,
+};
 use crate::clock;
 use crate::dto::ProgressDto;
 use crate::lifecycle::AppLifecycle;
@@ -23,9 +26,7 @@ use crate::platform::macos::audio::AppleAudioTools;
 use crate::platform::macos::priority::{Priority, run_at};
 use crate::platform::macos::trash::MacTrash;
 
-use super::pipeline::{
-    NoSourceCopyFaults, overall_backup_phase, run_matched_sources_with_adapters,
-};
+use super::pipeline::{NoSourceCopyFaults, overall_backup_phase, run_matched_sources_observed};
 use super::run_log::{append_trail, run_complete_fields, run_started_fields};
 use super::shared::{adapter_public_error, source_label};
 use super::trash::retire_ready_rule_sources_with_adapter;
@@ -229,12 +230,14 @@ pub(super) fn run_backup(
         runtime.snapshot.error = None;
         runtime.snapshot.failure_stage = None;
         runtime.snapshot.setting_applies_next_run = true;
+        clear_run_progress(&mut runtime.snapshot);
         for source in &matched {
             update_source(
                 &mut runtime.snapshot,
                 &source.authority.source.id,
                 |snapshot| {
                     snapshot.phase = BackupPhase::Scanning;
+                    snapshot.progress = ProgressDto::from(&Progress::default());
                     snapshot.deletion_ready = false;
                     snapshot.retirement_outcome = DeletionPhase::Inactive;
                     snapshot.error = None;
@@ -243,7 +246,7 @@ pub(super) fn run_backup(
         }
         publish_locked(app, &mut runtime);
     }
-    let outcomes = run_matched_sources_with_adapters(
+    let outcomes = run_matched_sources_observed(
         state,
         &matched,
         &AppleAudioTools,
@@ -251,6 +254,9 @@ pub(super) fn run_backup(
         &MacTrash,
         &SystemClock,
         &guard.cancellation,
+        &mut |snapshot| {
+            let _ = app.emit(SNAPSHOT_EVENT, snapshot);
+        },
     )?;
     guard.cancellation.check()?;
     let automatic_retirements = retire_ready_rule_sources_with_adapter(
@@ -359,6 +365,9 @@ pub(super) fn run_backup(
             BackupPhase::CompletedDeletionPending | BackupPhase::NothingNew
         ) {
             runtime.snapshot.last_success_at = Some(finished_at.clone());
+            runtime.snapshot.overall_progress.percent = 100;
+        } else {
+            clear_run_progress(&mut runtime.snapshot);
         }
         for matched_source in &matched {
             let source_phase = outcomes

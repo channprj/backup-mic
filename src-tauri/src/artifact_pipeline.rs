@@ -15,11 +15,12 @@ use backup_core::{
     deletion::TrashAdapter,
     error::CoreError,
     filesystem::{is_safe_relative_path, modified_nanos},
-    hash::hash_file,
+    hash::{hash_file, hash_file_checked, hold_uncached},
     ledger::{Ledger, VerifiedRecording},
     source::SourceId,
     state::CurrentStage,
 };
+use parking_lot::Mutex;
 use tempfile::TempPath;
 use uuid::Uuid;
 
@@ -44,9 +45,13 @@ pub struct SupersededWavRetirementReport {
     pub already_absent: u64,
 }
 
+/// Moves each WAV its verified M4A replaced to the Trash.
+///
+/// The ledger is locked only around its own calls. Hashing a whole recording under the lock would
+/// hang every settings command that needs the ledger.
 pub fn retire_superseded_wavs_for_source(
     destination_root: &Path,
-    ledger: &mut Ledger,
+    ledger: &Mutex<Ledger>,
     source_id: &SourceId,
     tools: &dyn AudioTools,
     trash: &dyn TrashAdapter,
@@ -56,6 +61,7 @@ pub fn retire_superseded_wavs_for_source(
     let canonical_root =
         fs::canonicalize(destination_root).map_err(|_| CoreError::DestinationUnavailable)?;
     let pending = ledger
+        .lock()
         .pending_superseded_wavs()?
         .into_iter()
         .filter(|evidence| evidence.source_id == *source_id)
@@ -83,13 +89,16 @@ pub fn retire_superseded_wavs_for_source(
         let metadata = match fs::symlink_metadata(&wav_path) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                ledger.mark_superseded_wav_absent_after_conversion(&evidence.recording_id)?;
+                ledger
+                    .lock()
+                    .mark_superseded_wav_absent_after_conversion(&evidence.recording_id)?;
                 report.already_absent = report.already_absent.saturating_add(1);
                 continue;
             }
             Err(error) => return Err(CoreError::CopyFailed(error)),
         };
         let recording = ledger
+            .lock()
             .verified_recording(&evidence.recording_id)?
             .ok_or(CoreError::LedgerCorrupt)?;
         if recording.source_id != *source_id
@@ -111,22 +120,20 @@ pub fn retire_superseded_wavs_for_source(
         if !canonical_wav.starts_with(&canonical_root) {
             return Err(CoreError::DestinationUnavailable);
         }
-        let wav_digest = hash_file(&canonical_wav)?;
-        if wav_digest.size != evidence.byte_count || wav_digest.sha256 != evidence.sha256 {
-            return Err(CoreError::HashMismatch);
-        }
         let source_audio = tools.inspect(&canonical_wav)?;
         let verified = validate_m4a_artifact(&source_audio, &artifact_audio)?;
         if recording.artifact.audio.as_ref() != Some(&verified) {
             return Err(CoreError::ArtifactInvalid);
         }
         cancellation.check()?;
-        let final_digest = hash_file(&canonical_wav)?;
-        if final_digest != wav_digest {
-            return Err(CoreError::SourceChanged);
+        let wav_digest = hash_file(&canonical_wav)?;
+        if wav_digest.size != evidence.byte_count || wav_digest.sha256 != evidence.sha256 {
+            return Err(CoreError::HashMismatch);
         }
         trash.move_to_trash(&canonical_wav)?;
-        ledger.mark_superseded_wav_moved_to_trash(&evidence.recording_id)?;
+        ledger
+            .lock()
+            .mark_superseded_wav_moved_to_trash(&evidence.recording_id)?;
         report.moved_to_trash = report.moved_to_trash.saturating_add(1);
     }
     Ok(report)
@@ -299,6 +306,7 @@ pub fn prepare_m4a(
 
     observer(CurrentStage::Conversion);
     cancellation.check()?;
+    let _uncached = hold_uncached(&wav_path)?;
     if let Err(error) = tools.convert_aac_lc_128k(&wav_path, &part_path, cancellation) {
         cleanup_owned_part(&part_path);
         return Err(error);
@@ -539,9 +547,32 @@ pub fn verify_published_artifact(
     tools: &dyn AudioTools,
     cancellation: &CancellationToken,
 ) -> Result<(), CoreError> {
+    verify_published_artifact_observed(
+        destination_root,
+        live_source_wav,
+        recording,
+        tools,
+        cancellation,
+        &mut |_| {},
+    )
+}
+
+pub fn verify_published_artifact_observed(
+    destination_root: &Path,
+    live_source_wav: &Path,
+    recording: &VerifiedRecording,
+    tools: &dyn AudioTools,
+    cancellation: &CancellationToken,
+    observer: &mut dyn FnMut(u64),
+) -> Result<(), CoreError> {
+    let mut on_bytes = |bytes| {
+        cancellation.check()?;
+        observer(bytes);
+        Ok(())
+    };
     cancellation.check()?;
     verify_source_metadata(live_source_wav, recording)?;
-    let source_digest = hash_file(live_source_wav)?;
+    let source_digest = hash_file_checked(live_source_wav, &mut on_bytes)?;
     verify_source_metadata(live_source_wav, recording)?;
     if source_digest.size != recording.source_size
         || source_digest.sha256 != recording.source_sha256
@@ -551,7 +582,7 @@ pub fn verify_published_artifact(
     let canonical_root =
         fs::canonicalize(destination_root).map_err(|_| CoreError::DestinationUnavailable)?;
     let artifact_path = resolve_regular(&canonical_root, &recording.artifact.relative_path)?;
-    let artifact_digest = hash_file(&artifact_path)?;
+    let artifact_digest = hash_file_checked(&artifact_path, &mut on_bytes)?;
     if artifact_digest.size != recording.artifact.byte_count
         || artifact_digest.sha256 != recording.artifact.sha256
     {

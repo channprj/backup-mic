@@ -131,6 +131,7 @@ fn raw_additional_files_are_copied_source_equal_under_source_extras() {
             observation,
             &destination_relative,
             &CancellationToken::default(),
+            &mut |_, _| {},
         )
         .unwrap();
 
@@ -204,6 +205,7 @@ fn additional_copy_rejects_an_observation_whose_name_does_not_match_its_path() {
         &forged,
         Path::new("source-extras/2026/2026-08-10/TX01/TX_MIC001_20260810_001116/file.m4a"),
         &CancellationToken::default(),
+        &mut |_, _| {},
     )
     .unwrap_err();
 

@@ -1,9 +1,4 @@
-use std::{
-    fmt::Write as _,
-    fs::File,
-    io::{BufReader, Read},
-    path::Path,
-};
+use std::{fmt::Write as _, fs::File, io::Read, path::Path};
 
 use sha2::{Digest, Sha256};
 
@@ -17,9 +12,44 @@ pub struct FileDigest {
 
 pub const HASH_BUFFER_BYTES: usize = 1024 * 1024;
 
-pub fn hash_file(path: &Path) -> Result<FileDigest, CoreError> {
+/// Opens a recording to be read once, from start to end, `HASH_BUFFER_BYTES` at a time. An uncached
+/// file has no read-ahead to make smaller reads cheap.
+pub(crate) fn open_uncached(path: &Path) -> Result<File, CoreError> {
     let file = File::open(path).map_err(CoreError::CopyFailed)?;
-    hash_reader(BufReader::with_capacity(HASH_BUFFER_BYTES, file), |_| {})
+    bypass_cache(&file);
+    Ok(file)
+}
+
+/// Keeps a recording out of the page cache. It is large and read once, so caching it only evicts
+/// what other apps are using, and a copy read back must come from the disk to prove anything.
+///
+/// Best effort: a volume that refuses, such as a network share, still copies correctly.
+pub(crate) fn bypass_cache(file: &File) {
+    #[cfg(target_vendor = "apple")]
+    let _ = rustix::fs::fcntl_nocache(file, true);
+    #[cfg(not(target_vendor = "apple"))]
+    let _ = file;
+}
+
+/// Keeps a recording that another process is about to read out of the page cache. `F_NOCACHE` covers
+/// one descriptor, while this covers every reader for as long as the returned file is open.
+pub fn hold_uncached(path: &Path) -> Result<File, CoreError> {
+    let file = File::open(path).map_err(CoreError::CopyFailed)?;
+    #[cfg(target_vendor = "apple")]
+    let _ = rustix::fs::fcntl_global_nocache(&file, true);
+    Ok(file)
+}
+
+pub fn hash_file(path: &Path) -> Result<FileDigest, CoreError> {
+    hash_file_checked(path, |_| Ok(()))
+}
+
+/// Hashes a file, calling `on_bytes` after every chunk so a caller can report progress or stop.
+pub fn hash_file_checked(
+    path: &Path,
+    on_bytes: impl FnMut(u64) -> Result<(), CoreError>,
+) -> Result<FileDigest, CoreError> {
+    hash_reader_checked(open_uncached(path)?, on_bytes)
 }
 
 pub fn hash_reader(

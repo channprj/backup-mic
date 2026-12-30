@@ -2,7 +2,7 @@ use std::{
     fs,
     path::Path,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use backup_core::{
@@ -21,12 +21,13 @@ use backup_core::{
     rule::{BackupRule, BackupRuleDraft, compile_rule},
     rule_scanner::scan_rule_once,
     source::{MountedSourceAuthority, SourceId, SourceRecord},
-    state::BackupPhase,
+    state::{BackupPhase, CurrentStage},
 };
 use backup_mic_lib::{
     app_state::AppState,
+    dto::AppSnapshotDto,
     orchestrator::{
-        NoSourceCopyFaults, SourceCopyFaults, overall_backup_phase,
+        NoSourceCopyFaults, SourceCopyFaults, overall_backup_phase, run_matched_sources_observed,
         run_matched_sources_with_adapters,
     },
     platform::{device_registry::MountedVolume, macos::audio::AudioTools},
@@ -1094,6 +1095,170 @@ fn companion_only_rule_completes_a_source_barrier_without_starting_conversion() 
             .unwrap()
             .is_some()
     );
+}
+
+/// Runs the pipeline and returns the snapshots it published, checked for what every run promises.
+fn observed_run(
+    fixture: &Fixture,
+    sources: &[MatchedSource],
+    faults: &dyn SourceCopyFaults,
+) -> (
+    Vec<backup_mic_lib::orchestrator::SourceRunOutcome>,
+    Vec<AppSnapshotDto>,
+) {
+    let mut snapshots = Vec::<AppSnapshotDto>::new();
+    let started = Instant::now();
+    let outcomes = run_matched_sources_observed(
+        &fixture.state,
+        sources,
+        &FakeAudioTools,
+        faults,
+        &BackupTrash,
+        &InstantClock,
+        &CancellationToken::default(),
+        &mut |snapshot| snapshots.push(snapshot.clone()),
+    )
+    .unwrap();
+    let ticks = started.elapsed().as_millis() / 250;
+
+    // The first snapshot and each recorder's last one are published whatever the clock says.
+    let mut stage_changes = 1 + sources.len() as u128;
+    for pair in snapshots.windows(2) {
+        let [before, after] = pair else {
+            unreachable!()
+        };
+        assert!(after.revision > before.revision);
+        let (earlier, later) = (&before.overall_progress, &after.overall_progress);
+        assert!(later.percent >= earlier.percent);
+        assert!(later.copied_bytes >= earlier.copied_bytes);
+        assert!(later.verified_files >= earlier.verified_files);
+        stage_changes += u128::from(before.current_stage != after.current_stage);
+    }
+    assert!(snapshots.len() as u128 <= stage_changes + ticks);
+    let running = &snapshots[..snapshots.len() - 1];
+    assert!(running.iter().all(|snapshot| {
+        snapshot.message_code == "backup_in_progress"
+            && snapshot.overall_progress.percent < 100
+            && snapshot
+                .current_item_ordinal
+                .is_some_and(|ordinal| ordinal <= snapshot.overall_progress.total_files)
+    }));
+    let last = snapshots.last().unwrap();
+    assert_eq!(last.current_stage, None);
+    assert_eq!(last.current_item_ordinal, None);
+    assert!(last.sources.iter().all(|source| !matches!(
+        source.phase,
+        BackupPhase::Scanning | BackupPhase::Copying | BackupPhase::Verifying
+    )));
+    (outcomes, snapshots)
+}
+
+fn stages(snapshots: &[AppSnapshotDto]) -> Vec<CurrentStage> {
+    let mut stages = snapshots
+        .iter()
+        .filter_map(|snapshot| snapshot.current_stage)
+        .collect::<Vec<_>>();
+    stages.dedup();
+    stages
+}
+
+#[test]
+fn progress_covers_copies_companions_conversion_and_files_verified_again() {
+    let fixture = Fixture::new();
+    let (zoom_root, mut zoom) = fixture.add_source(
+        "ZOOM",
+        "Zoom H1n",
+        "zoom-",
+        "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    );
+    let (_sony_root, sony) = fixture.add_source(
+        "SONY",
+        "Sony PCM",
+        "sony-",
+        "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+    );
+    let companion = vec![7_u8; 8 * 1024 * 1024];
+    fs::write(
+        zoom_root.path().join("RECORD/FOLDER01/notes.TXT"),
+        &companion,
+    )
+    .unwrap();
+    let mut draft = draft_from_rule(&zoom.rule);
+    draft.backup_file_globs.push("RECORD/**/*.TXT".to_owned());
+    zoom.rule = fixture
+        .state
+        .save_backup_rule_for_state(draft, "2026-08-10T00:01:00Z")
+        .unwrap();
+    let sources = [zoom, sony];
+
+    let (outcomes, snapshots) = observed_run(&fixture, &sources, &NoSourceCopyFaults);
+
+    assert!(outcomes.iter().all(|outcome| outcome.error.is_none()));
+    let seen = stages(&snapshots);
+    for stage in [
+        CurrentStage::Copy,
+        CurrentStage::Sha256Verification,
+        CurrentStage::Conversion,
+        CurrentStage::ArtifactVerification,
+    ] {
+        assert!(seen.contains(&stage), "{stage:?} was never shown");
+    }
+    let last = &snapshots.last().unwrap().overall_progress;
+    assert_eq!((last.verified_files, last.total_files), (3, 3));
+    assert_eq!(last.copied_bytes, last.bytes_requiring_copy);
+    assert!(last.copied_bytes > companion.len() as u64);
+
+    // Nothing is new the second time, yet every byte is read and counted again.
+    let (_, snapshots) = observed_run(&fixture, &sources, &NoSourceCopyFaults);
+
+    assert!(stages(&snapshots).contains(&CurrentStage::Sha256Verification));
+    assert!(!stages(&snapshots).contains(&CurrentStage::Conversion));
+    let last = &snapshots.last().unwrap().overall_progress;
+    assert_eq!((last.verified_files, last.copied_bytes), (3, 0));
+    assert_eq!(last.percent, 99);
+}
+
+#[test]
+fn a_failed_recorder_leaves_no_progress_behind_and_does_not_hold_back_the_run() {
+    let fixture = Fixture::new();
+    let (_first_root, first) = fixture.add_source(
+        "ZOOM",
+        "Zoom H1n",
+        "zoom-",
+        "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    );
+    let (_second_root, second) = fixture.add_source(
+        "SONY",
+        "Sony PCM",
+        "sony-",
+        "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+    );
+    let failed_id = first.authority.source.id.clone();
+
+    let (outcomes, snapshots) = observed_run(
+        &fixture,
+        &[first, second],
+        &FailSource {
+            source_id: failed_id.clone(),
+        },
+    );
+
+    assert_eq!(
+        outcomes
+            .iter()
+            .filter(|outcome| outcome.error.is_some())
+            .count(),
+        1
+    );
+    let last = snapshots.last().unwrap();
+    assert_eq!(last.overall_progress.percent, 99);
+    let failed = last
+        .sources
+        .iter()
+        .find(|source| source.source_id == failed_id.as_str())
+        .unwrap();
+    assert_eq!(failed.phase, BackupPhase::Idle);
+    assert_eq!(failed.progress.percent, 0);
 }
 
 fn write_pcm_wav(path: &Path, sample: i16) {

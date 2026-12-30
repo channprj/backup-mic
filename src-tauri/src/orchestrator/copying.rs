@@ -6,7 +6,7 @@ use std::time::Instant;
 use backup_core::artifact::OutputFormat;
 use backup_core::backup::{
     BackupItemContext, CopyFaultPoint, CopyFaults, execute_additional_file_copy,
-    prepare_backup_item_observed, progress_for_plans,
+    prepare_backup_item_observed,
 };
 use backup_core::batch::{BatchItemKey, BatchPhase, M4A_PROFILE_ID};
 use backup_core::clock::Clock;
@@ -18,13 +18,13 @@ use backup_core::destination::DestinationDisposition;
 use backup_core::error::CoreError;
 use backup_core::rule_scanner::SelectedFileKind;
 use backup_core::source::SourceId;
-use backup_core::state::BackupPhase;
+use backup_core::state::{BackupPhase, CurrentStage};
 use uuid::Uuid;
 
 use crate::app_state::AppState;
 use crate::artifact_pipeline::{
     finalize_prepared_m4a, order_conversion_cohort, prepare_m4a, prove_header_only_wav,
-    retire_superseded_wavs_for_source, verify_published_artifact,
+    retire_superseded_wavs_for_source, verify_published_artifact_observed,
 };
 use crate::clock;
 use crate::platform::macos::audio::AudioTools;
@@ -34,6 +34,7 @@ use super::pipeline::{
     revalidate_run_context, settle_source_failure, source_failure_is_process_wide,
 };
 use super::planning::PreparedSource;
+use super::progress::RunProgress;
 use super::run_log::SourceRunLog;
 use super::shared::resolve_live_source;
 
@@ -49,6 +50,7 @@ pub(super) fn process_prepared_source(
     destination_trash: &dyn TrashAdapter,
     clock: &dyn Clock,
     cancellation: &backup_core::backup::CancellationToken,
+    run_progress: &mut RunProgress<'_>,
 ) -> Result<SourceRunOutcome, CoreError> {
     if source.authority.source.id != source.source_id
         || source.authority.source.rule_id != source.rule.id
@@ -103,15 +105,10 @@ pub(super) fn process_prepared_source(
         source_id: &source.source_id,
         faults: source_faults,
     };
-    let mut progress = progress_for_plans(
-        &source
-            .recording_plans
-            .iter()
-            .map(|prepared| prepared.plan.clone())
-            .collect::<Vec<_>>(),
-    )?;
+    let mut progress = source.planned.clone();
 
-    for plan in &source.companion_plans {
+    for (index, plan) in source.companion_plans.iter().enumerate() {
+        run_progress.begin_item(index);
         let copies = plan.disposition == DestinationDisposition::Copy;
         log.at(
             if copies {
@@ -144,6 +141,14 @@ pub(super) fn process_prepared_source(
                     &plan.source,
                     &plan.relative_destination,
                     cancellation,
+                    &mut |bytes, stage| {
+                        if copies && stage == CurrentStage::Copy {
+                            progress.record_copy(bytes);
+                        } else {
+                            progress.record_verification(bytes);
+                        }
+                        run_progress.observe(&progress, stage);
+                    },
                 )
                 .and_then(|file| {
                     if plan
@@ -179,9 +184,12 @@ pub(super) fn process_prepared_source(
                 source_id: source.source_id.clone(),
                 relative_path: plan.source.relative_path.clone(),
             })?;
+        progress.record_verified_file();
+        run_progress.observe(&progress, CurrentStage::Sha256Verification);
     }
 
-    for prepared in &source.recording_plans {
+    for (index, prepared) in source.recording_plans.iter().enumerate() {
+        run_progress.begin_item(source.companion_plans.len() + index);
         let copies = prepared.plan.disposition == DestinationDisposition::Copy;
         log.at(
             if copies { "copy" } else { "reverify" },
@@ -206,14 +214,24 @@ pub(super) fn process_prepared_source(
                 let mut existing = prepared.existing.clone().ok_or(CoreError::LedgerCorrupt)?;
                 resolve_live_source(&source.source_root, &prepared.plan.source.relative_path)
                     .and_then(|source_path| {
-                        verify_published_artifact(
+                        verify_published_artifact_observed(
                             destination,
                             &source_path,
                             &existing,
                             audio_tools,
                             cancellation,
+                            &mut |bytes| {
+                                progress.record_verification(bytes);
+                                run_progress.observe(&progress, CurrentStage::Sha256Verification);
+                            },
                         )
                     })?;
+                // The second pass is over the M4A, which is smaller than the WAV it was planned as.
+                progress.record_verification(
+                    existing
+                        .source_size
+                        .saturating_sub(existing.artifact.byte_count),
+                );
                 existing.backup_run_id.clone_from(&run_id);
                 existing.verified_at = clock::now_string();
                 existing.id = state.ledger.lock().commit_verified_recording(&existing)?;
@@ -232,7 +250,7 @@ pub(super) fn process_prepared_source(
                 &mut progress,
                 &scoped_faults,
                 cancellation,
-                &mut |_, _| {},
+                &mut |progress, stage| run_progress.observe(progress, stage),
             )
             .and_then(|mut recording| {
                 recording.id = if prepared.replace_existing_m4a {
@@ -268,6 +286,8 @@ pub(super) fn process_prepared_source(
                 source_id: source.source_id.clone(),
                 relative_path: prepared.plan.source.relative_path.clone(),
             })?;
+        progress.record_verified_file();
+        run_progress.observe(&progress, CurrentStage::Sha256Verification);
     }
 
     log.at("copy_barrier", None);
@@ -344,7 +364,9 @@ pub(super) fn process_prepared_source(
                 .ledger
                 .lock()
                 .begin_conversion_cohort(&run_id, &ids, M4A_PROFILE_ID)?;
-            for mut recording in convertible {
+            for (index, mut recording) in convertible.into_iter().enumerate() {
+                run_progress.begin_item(index);
+                run_progress.observe(&progress, CurrentStage::Conversion);
                 recording.backup_run_id.clone_from(&run_id);
                 recording.verified_at = clock::now_string();
                 log.at("conversion", Some(&recording.artifact.relative_path));
@@ -354,7 +376,7 @@ pub(super) fn process_prepared_source(
                     &recording,
                     audio_tools,
                     cancellation,
-                    &mut |_| {},
+                    &mut |stage| run_progress.observe(&progress, stage),
                 ) {
                     Ok(prepared) => prepared,
                     Err(error) => {
@@ -372,6 +394,8 @@ pub(super) fn process_prepared_source(
                     ledger.mark_conversion_item_verified(&run_id, &prepared.recording.id)?;
                 }
                 finalize_prepared_m4a(&prepared)?;
+                progress.record_verification(prepared.superseded_wav_size.saturating_mul(2));
+                run_progress.observe(&progress, CurrentStage::ArtifactVerification);
                 converted_files = converted_files.saturating_add(1);
                 log.file_converted(
                     &prepared.recording.artifact.relative_path,
@@ -383,17 +407,14 @@ pub(super) fn process_prepared_source(
             state.ledger.lock().commit_m4a_barrier(&run_id)?;
         }
         log.at("wav_retirement", None);
-        let retirement = {
-            let mut ledger = state.ledger.lock();
-            retire_superseded_wavs_for_source(
-                destination,
-                &mut ledger,
-                &source.source_id,
-                audio_tools,
-                destination_trash,
-                cancellation,
-            )
-        };
+        let retirement = retire_superseded_wavs_for_source(
+            destination,
+            &state.ledger,
+            &source.source_id,
+            audio_tools,
+            destination_trash,
+            cancellation,
+        );
         if let Err(error) = retirement {
             return finish_source_failure(state, clock, &log, source, run_id, error);
         }

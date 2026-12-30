@@ -1,6 +1,6 @@
 use std::{
     fs::{self, File},
-    io,
+    io::{self, BufReader},
     path::{Component, Path, PathBuf},
 };
 
@@ -11,7 +11,7 @@ use crate::{
     deletion::TrashAdapter,
     destination::recording_archive_directory,
     error::CoreError,
-    hash::hash_file,
+    hash::{HASH_BUFFER_BYTES, bypass_cache, hash_file, open_uncached},
     ledger::{Ledger, VerifiedRecording},
     recording::parse_recording_name,
     rule::{BackupRule, destination_stem, is_dji_calendar_rule},
@@ -763,7 +763,8 @@ fn copy_verified_file(
         .ok_or(CoreError::DestinationUnavailable)?;
     prepare_safe_directory(root, parent)?;
     let mut temporary = NamedTempFile::new_in(parent).map_err(CoreError::CopyFailed)?;
-    let mut source = File::open(old_path).map_err(CoreError::CopyFailed)?;
+    bypass_cache(temporary.as_file());
+    let mut source = BufReader::with_capacity(HASH_BUFFER_BYTES, open_uncached(old_path)?);
     let copied = io::copy(&mut source, temporary.as_file_mut()).map_err(CoreError::CopyFailed)?;
     if copied != byte_count {
         return Err(CoreError::HashMismatch);
