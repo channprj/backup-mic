@@ -24,7 +24,7 @@ use backup_core::{
 use tauri::AppHandle;
 
 use super::{
-    Hold, STOP_TIMEOUT, TranscriptionService,
+    Hold, STOP_TIMEOUT, TranscriptionService, depends_on_backup_folder,
     dto::{ServerKeyDto, TranscriptionPhaseDto},
     engine::{EngineError, TranscriptionEngine},
     helper::HelperEngine,
@@ -201,6 +201,9 @@ impl TranscriptionService {
                 return;
             };
             if self.create_output_folder(&candidate.output_root).is_err() {
+                if self.is_waiting(&candidate) {
+                    continue;
+                }
                 self.fail_pass(app, "transcription_output_failed");
                 return;
             }
@@ -304,17 +307,34 @@ impl TranscriptionService {
             (ledger.verified_recordings()?, rule_names)
         };
         let skipped = self.inner.skipped.lock().clone();
-        Ok(pending_candidates(
+        let destination = self.inner.state.destination();
+        let mut candidates = pending_candidates(
             recordings,
             settings,
-            &self.inner.state.destination(),
+            &destination,
             &self.inner.defaults.former_output_directory,
             &skipped,
             &SourceLabels {
                 rule_names,
                 offset: Some(clock::local_offset()),
             },
-        ))
+        );
+        if let Err(error) = self.inner.state.check_destination() {
+            candidates.retain(|candidate| {
+                [&candidate.audio_path, &candidate.output_root]
+                    .iter()
+                    .all(|path| !depends_on_backup_folder(path, &destination, &error))
+            });
+        }
+        Ok(candidates)
+    }
+
+    /// Whether `candidate` cannot be read or its transcript written right now, for a reason that is
+    /// not its own. The queue finds it again once its folder is back.
+    fn is_waiting(&self, candidate: &Candidate) -> bool {
+        !candidate.audio_path.is_file()
+            || self.check_folder(&candidate.audio_path).is_err()
+            || self.check_folder(&candidate.output_root).is_err()
     }
 
     /// Transcribes one recording and records the outcome. Returns whether the pass must stop.
@@ -374,6 +394,7 @@ impl TranscriptionService {
                     translator,
                     target_language: &settings.translation.target_language,
                 }),
+                can_write: &|| self.check_folder(&candidate.output_root).is_ok(),
                 cancel,
             },
             engine,
@@ -472,8 +493,7 @@ impl TranscriptionService {
                 );
                 true
             }
-            Err(error) if !candidate.audio_path.is_file() => {
-                // The backup folder went away. The recording is found again once it is back.
+            Err(error) if self.is_waiting(candidate) => {
                 self.audit(
                     AuditLevel::Warning,
                     "transcription.postponed",
@@ -574,8 +594,13 @@ impl TranscriptionService {
 
 #[cfg(test)]
 mod tests {
+    use backup_core::{ledger::VerifiedRecording, source::SourceRecord};
+
     use super::*;
-    use crate::transcription::tests::service;
+    use crate::transcription::{
+        queue::tests::recording,
+        tests::{another_disk, service},
+    };
 
     fn candidate(id: &str) -> Candidate {
         Candidate {
@@ -589,6 +614,75 @@ mod tests {
             name_start: None,
             modified_at: None,
         }
+    }
+
+    #[test]
+    fn another_disk_at_the_backup_path_holds_back_only_what_belongs_on_the_backup_disk() {
+        let (service, root) = service();
+        let (current, earlier) = (root.path().join("Backup Mic"), root.path().join("Earlier"));
+        std::fs::create_dir(&earlier).unwrap();
+        let verified_at = "2026-10-28T02:00:00Z";
+        {
+            let mut ledger = service.inner.state.ledger.lock();
+            let source = SourceRecord {
+                id: recording("", "", "").source_id,
+                rule_id: ledger.dji_rule().unwrap().id,
+                volume_uuid: "11111111-1111-4111-8111-111111111111".to_owned(),
+                legacy_slot: None,
+                display_name: "TX01".to_owned(),
+            };
+            ledger.upsert_source(&source, verified_at).unwrap();
+        }
+        for (folder, id, archive_root) in [
+            (&current, "current", None),
+            (&earlier, "earlier", Some(earlier.clone())),
+        ] {
+            let name = format!("{id}.m4a");
+            std::fs::write(folder.join(&name), "audio").unwrap();
+            let recording = VerifiedRecording {
+                archive_root,
+                backup_run_id: id.to_owned(),
+                ..recording(id, &name, verified_at)
+            };
+            let mut ledger = service.inner.state.ledger.lock();
+            ledger
+                .begin_backup_run(id, &recording.source_id, verified_at, 4)
+                .unwrap();
+            ledger.commit_verified_recording(&recording).unwrap();
+        }
+        let pending = |output_directory| {
+            let settings = TranscriptionSettings {
+                enabled: true,
+                include_existing_recordings: true,
+                output_directory,
+                ..TranscriptionSettings::default()
+            };
+            service.pending(&settings).unwrap()
+        };
+        let ids = |candidates: Vec<Candidate>| {
+            let ids = candidates
+                .into_iter()
+                .map(|candidate| candidate.recording_id);
+            ids.collect::<Vec<_>>()
+        };
+        let candidates = pending(None);
+        assert_eq!(ids(candidates.clone()), ["current", "earlier"]);
+        assert!(
+            !candidates
+                .iter()
+                .any(|candidate| service.is_waiting(candidate))
+        );
+
+        service.inner.state.runtime.lock().destination_identity = Some(another_disk());
+        assert_eq!(ids(pending(None)), ["earlier"]);
+        assert_eq!(ids(pending(Some(current.join("text")))), [""; 0]);
+        assert!(service.is_waiting(&candidates[0]), "found before the swap");
+        assert!(!service.is_waiting(&candidates[1]));
+        for candidate in &candidates {
+            let created = service.create_output_folder(&candidate.output_root);
+            assert_eq!(created.is_ok(), candidate.recording_id == "earlier");
+        }
+        assert!(!current.join("transcripts").exists());
     }
 
     #[test]
