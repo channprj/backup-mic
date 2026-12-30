@@ -6,6 +6,7 @@
 
 use std::{
     collections::HashSet,
+    path::Path,
     sync::{
         Arc, PoisonError,
         atomic::{AtomicBool, Ordering},
@@ -324,11 +325,7 @@ impl TranscriptionService {
             },
         );
         if let Err(error) = self.inner.state.check_destination() {
-            candidates.retain(|candidate| {
-                [&candidate.audio_path, &candidate.output_root]
-                    .iter()
-                    .all(|path| !depends_on_backup_folder(path, &destination, &error))
-            });
+            candidates.retain(|candidate| !needs_backup_folder(candidate, &destination, &error));
         }
         Ok(candidates)
     }
@@ -336,9 +333,11 @@ impl TranscriptionService {
     /// Whether `candidate` cannot be read or its transcript written right now, for a reason that is
     /// not its own. The queue finds it again once its folder is back.
     fn is_waiting(&self, candidate: &Candidate) -> bool {
+        let state = &self.inner.state;
         !candidate.audio_path.is_file()
-            || self.check_folder(&candidate.audio_path).is_err()
-            || self.check_folder(&candidate.output_root).is_err()
+            || state
+                .check_destination()
+                .is_err_and(|error| needs_backup_folder(candidate, &state.destination(), &error))
     }
 
     /// Transcribes one recording and records the outcome. Returns whether the pass must stop.
@@ -595,8 +594,20 @@ impl TranscriptionService {
     }
 }
 
+/// Whether `candidate` cannot be read or its transcript written for `error`, the reason the backup
+/// folder cannot be used.
+fn needs_backup_folder(candidate: &Candidate, backup_folder: &Path, error: &CoreError) -> bool {
+    let depends = |path| depends_on_backup_folder(path, backup_folder, error);
+    // One that only cannot be written still gives its recordings.
+    let is_readable =
+        matches!(error, CoreError::DestinationPermissionDenied) && backup_folder.read_dir().is_ok();
+    depends(&candidate.output_root) || !is_readable && depends(&candidate.audio_path)
+}
+
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
     use backup_core::{ledger::VerifiedRecording, source::SourceRecord};
 
     use super::*;
@@ -620,7 +631,7 @@ mod tests {
     }
 
     #[test]
-    fn another_disk_at_the_backup_path_holds_back_only_what_belongs_on_the_backup_disk() {
+    fn an_unusable_backup_folder_holds_back_only_what_depends_on_it() {
         let (service, root) = service();
         let (current, earlier) = (root.path().join("Backup Mic"), root.path().join("Earlier"));
         std::fs::create_dir(&earlier).unwrap();
@@ -686,6 +697,18 @@ mod tests {
             assert_eq!(created.is_ok(), candidate.recording_id == "earlier");
         }
         assert!(!current.join("transcripts").exists());
+
+        service.inner.state.runtime.lock().destination_identity = None;
+        let set_mode = |mode| {
+            std::fs::set_permissions(&current, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let elsewhere = || Some(earlier.join("text"));
+        set_mode(0o500);
+        assert_eq!(ids(pending(None)), ["earlier"]);
+        assert_eq!(ids(pending(elsewhere())), ["current", "earlier"]);
+        set_mode(0o000);
+        assert_eq!(ids(pending(elsewhere())), ["earlier"]);
+        set_mode(0o700);
     }
 
     #[test]
