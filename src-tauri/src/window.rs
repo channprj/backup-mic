@@ -32,11 +32,12 @@ struct Slot {
 }
 
 impl Slot {
-    /// Returns whether the page can go on screen now; otherwise its load will put it there.
+    /// Returns whether the page can go on screen now; otherwise its load will put it there. Asking
+    /// twice does not wait for the load, so a page that failed to load cannot keep the window away.
     fn show(&mut self) -> bool {
-        self.wanted = true;
+        let asked_before = std::mem::replace(&mut self.wanted, true);
         self.turn += 1;
-        self.loaded
+        self.loaded || asked_before
     }
 
     /// Returns whether the page that just loaded is still asked for.
@@ -79,6 +80,11 @@ pub fn show(app: &AppHandle, label: &'static str) -> tauri::Result<()> {
         Some(_) => Ok(()),
         None => build(app, label),
     }
+}
+
+pub fn is_visible(app: &AppHandle, label: &str) -> bool {
+    app.get_webview_window(label)
+        .is_some_and(|window| window.is_visible().unwrap_or(false))
 }
 
 fn build(app: &AppHandle, label: &'static str) -> tauri::Result<()> {
@@ -125,6 +131,7 @@ pub fn hide(app: &AppHandle, label: &str) -> tauri::Result<()> {
         // Shows and hides happen on the main thread, so deciding there cannot race them.
         let _ = app.run_on_main_thread(move || {
             if with_slot(&handle, &label, |slot| slot.expired(turn))
+                && !is_held_open(&handle, &label)
                 && let Some(window) = handle.get_webview_window(&label)
             {
                 let _ = window.destroy();
@@ -134,17 +141,22 @@ pub fn hide(app: &AppHandle, label: &str) -> tauri::Result<()> {
     Ok(())
 }
 
+/// The popover may have a folder picker attached or a confirmation waiting, which must outlive a
+/// focus loss and the window's own expiry.
+fn is_held_open(app: &AppHandle, label: &str) -> bool {
+    label == POPOVER && app.state::<AppState>().should_keep_window_open()
+}
+
 pub fn handle_event(window: &tauri::Window, event: &WindowEvent) {
     match event {
         WindowEvent::CloseRequested { api, .. } => {
             api.prevent_close();
             let _ = hide(window.app_handle(), window.label());
         }
-        WindowEvent::Focused(false) => {
-            let state = window.state::<AppState>();
-            if window.label() == POPOVER && !state.should_keep_window_open() {
-                let _ = hide(window.app_handle(), window.label());
-            }
+        WindowEvent::Focused(false)
+            if window.label() == POPOVER && !is_held_open(window.app_handle(), POPOVER) =>
+        {
+            let _ = hide(window.app_handle(), window.label());
         }
         _ => {}
     }
@@ -162,6 +174,16 @@ mod tests {
 
         assert!(!slot.load());
         assert!(slot.show(), "a loaded page shows at once");
+    }
+
+    #[test]
+    fn a_page_that_never_loads_still_shows_when_asked_for_again() {
+        let mut slot = Slot::default();
+        assert!(!slot.show());
+        assert!(slot.show());
+
+        slot.hide();
+        assert!(!slot.show(), "a hide starts the wait over");
     }
 
     #[test]

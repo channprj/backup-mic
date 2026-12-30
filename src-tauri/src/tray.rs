@@ -1,5 +1,5 @@
 use tauri::{
-    App, Manager,
+    App,
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
 };
 
@@ -36,10 +36,7 @@ pub fn setup(app: &App) -> tauri::Result<()> {
 }
 
 fn toggle_popover(app: &tauri::AppHandle) {
-    let visible = app
-        .get_webview_window(window::POPOVER)
-        .is_some_and(|popover| popover.is_visible().unwrap_or(false));
-    let _ = if visible {
+    let _ = if window::is_visible(app, window::POPOVER) {
         window::hide(app, window::POPOVER)
     } else {
         window::show(app, window::POPOVER)

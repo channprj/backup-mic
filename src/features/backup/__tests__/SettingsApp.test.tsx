@@ -122,6 +122,17 @@ describe("SettingsView", () => {
     expect(toggle).not.toBeChecked();
   });
 
+  it("scrolls the rows inside the window and keeps a failure out of the scroll area", async () => {
+    const { actions } = renderSettings();
+    actions.setAutomaticBackup.mockRejectedValue({ message_code: "ledger_operation_failed" });
+    const row = screen.getByRole("switch", { name: "자동으로 백업" });
+    const scrollArea = row.closest<HTMLElement>(".overflow-y-auto");
+    expect(scrollArea).toHaveClass("min-h-0", "flex-1");
+
+    fireEvent.click(row);
+    expect(scrollArea).not.toContainElement(await screen.findByRole("alert"));
+  });
+
   it("opens the current log and keeps controls keyboard reachable", () => {
     const { actions } = renderSettings();
     const openLogs = screen.getByRole("button", { name: "로그 열기" });

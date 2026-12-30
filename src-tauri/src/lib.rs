@@ -184,7 +184,14 @@ pub fn run() {
             if initial_setup == dto::SetupStateDto::NeedsDestination {
                 let app_handle = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
-                    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                    // The folder picker attaches to the window in front, so it waits for the
+                    // popover, but not forever.
+                    for _ in 0..20 {
+                        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                        if window::is_visible(&app_handle, window::POPOVER) {
+                            break;
+                        }
+                    }
                     let _ = commands::choose_destination_for_state(
                         &app_handle,
                         &destination_dialog_state,
