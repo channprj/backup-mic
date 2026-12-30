@@ -1,13 +1,13 @@
 //! TinyASR, the model that comes with the app. It runs on the CPU, and hears one language at a
 //! time.
 
-use std::path::Path;
+use std::{ops::Range, path::Path};
 
 use speech_helper::{
-    EngineError, SAMPLE_RATE, Transcript,
+    EngineError, SAMPLE_RATE, Segment, Transcript,
     lines::{Heard, HeardSegment, HeardWord},
-    overall_percent,
-    wav::PcmWav,
+    overall_percent, samples_to_ms,
+    wav::{PcmWav, quietest_cut},
 };
 use tinyasr::{DEFAULT_BEAM, DEFAULT_CONTEXT_SCORE, Models, Transcription, Word, lid};
 
@@ -33,6 +33,20 @@ const READ_SAMPLES: usize = 10 * SAMPLE_RATE;
 /// it. A cough at the start must not choose the language of an hour.
 const LISTEN_SAMPLES: usize = 60 * SAMPLE_RATE;
 const ENOUGH_SPEECH: usize = 10 * SAMPLE_RATE;
+
+/// Silence put before what the model listens to: it misses a sentence that starts right away.
+const LEAD: usize = SAMPLE_RATE * 6 / 10;
+/// The model can pass over whole sentences that follow a short pause, so a stretch this long
+/// without words is listened to again.
+const MISSED: usize = 2 * SAMPLE_RATE;
+/// A stretch starts and ends at the quietest point this close to the words around it, because
+/// the model takes the last sound of a word for a short phrase of its own.
+const EDGE: usize = SAMPLE_RATE;
+/// What is still shorter than this is such a sound.
+const SHORTEST_FIND_MS: u64 = 1_000;
+/// The wide search sometimes finds nothing in fast speech, where taking the likeliest word each
+/// time does.
+const SECOND_BEAM: usize = 1;
 
 /// Whether every file of the model is in `folder`.
 pub fn is_installed(folder: &Path) -> bool {
@@ -80,29 +94,15 @@ impl TinyAsrEngine {
                 segments: Vec::new(),
             });
         };
-        let models = self.models_for(folder, pack)?;
-        let mut transcription = Transcription::new(models, &language, DEFAULT_BEAM)
-            .map_err(|_| EngineError::BundledModelUnavailable)?;
-        let terms = terms.iter().map(String::as_str).collect::<Vec<_>>();
-        transcription.set_context_phrases(&terms, DEFAULT_CONTEXT_SCORE);
-
-        let mut segments = Vec::new();
-        let mut start = 0;
-        while start < wav.samples() {
-            let samples = wav
-                .read(start, READ_SAMPLES)
-                .map_err(|_| EngineError::DecodeFailed)?;
-            transcription.push(&samples);
-            for words in transcription.by_ref() {
-                segments.extend(heard(&words).lines(0));
-            }
-            progress(overall_percent(start, samples.len(), wav.samples(), 100));
-            start += samples.len();
-        }
-        transcription.finish();
-        for words in transcription {
-            segments.extend(heard(&words).lines(0));
-        }
+        let listener = Listener {
+            models: self.models_for(folder, pack)?,
+            language: &language,
+            terms: &terms.iter().map(String::as_str).collect::<Vec<_>>(),
+        };
+        let first = listener.listen(wav, 0..wav.samples(), DEFAULT_BEAM, progress)?;
+        let segments = listen_again(wav, first, |wav, stretch| {
+            listener.listen(wav, stretch, SECOND_BEAM, |_| {})
+        })?;
         Ok(Transcript {
             language: Some(language),
             segments,
@@ -122,6 +122,111 @@ impl TinyAsrEngine {
             .map(|(_, models)| models)
             .ok_or(EngineError::BundledModelUnavailable)
     }
+}
+
+struct Listener<'a> {
+    models: &'a Models,
+    language: &'a str,
+    terms: &'a [&'a str],
+}
+
+impl Listener<'_> {
+    /// The lines heard in `stretch`, timed from the start of the recording.
+    fn listen(
+        &self,
+        wav: &mut PcmWav,
+        stretch: Range<usize>,
+        beam: usize,
+        progress: impl Fn(i32),
+    ) -> Result<Vec<Segment>, EngineError> {
+        let mut transcription = Transcription::new(self.models, self.language, beam)
+            .map_err(|_| EngineError::BundledModelUnavailable)?;
+        transcription.set_context_phrases(self.terms, DEFAULT_CONTEXT_SCORE);
+        transcription.push(&[0.0; LEAD]);
+        let mut lines = Vec::new();
+        let mut start = stretch.start;
+        while start < stretch.end {
+            let samples = wav
+                .read(start, READ_SAMPLES.min(stretch.end - start))
+                .map_err(|_| EngineError::DecodeFailed)?;
+            transcription.push(&samples);
+            for words in transcription.by_ref() {
+                lines.extend(heard(&words).lines(samples_to_ms(stretch.start)));
+            }
+            progress(overall_percent(start, samples.len(), wav.samples(), 100));
+            start += samples.len();
+        }
+        transcription.finish();
+        for words in transcription {
+            lines.extend(heard(&words).lines(samples_to_ms(stretch.start)));
+        }
+        for line in &mut lines {
+            line.start_ms = line.start_ms.saturating_sub(samples_to_ms(LEAD));
+            line.end_ms = line.end_ms.saturating_sub(samples_to_ms(LEAD));
+        }
+        Ok(lines)
+    }
+}
+
+/// `lines` with what `listen` hears in the stretches that have none.
+fn listen_again(
+    wav: &mut PcmWav,
+    mut lines: Vec<Segment>,
+    mut listen: impl FnMut(&mut PcmWav, Range<usize>) -> Result<Vec<Segment>, EngineError>,
+) -> Result<Vec<Segment>, EngineError> {
+    let mut missed = without_words(&lines, &(0..wav.samples()));
+    while let Some(stretch) = missed.pop() {
+        let inside = away_from_words(wav, &stretch)?;
+        let mut found = listen(wav, inside)?;
+        found.retain(|line| line.end_ms.saturating_sub(line.start_ms) >= SHORTEST_FIND_MS);
+        if !found.is_empty() {
+            let left = without_words(&found, &stretch);
+            // Times the model got wrong must not bring the same stretch back for ever.
+            missed.extend(left.into_iter().filter(|left| left.len() < stretch.len()));
+            lines.extend(found);
+        }
+    }
+    lines.sort_by_key(|line| line.start_ms);
+    Ok(lines)
+}
+
+/// The parts of `stretch` that are long enough to hold a sentence and have no line in them.
+fn without_words(lines: &[Segment], stretch: &Range<usize>) -> Vec<Range<usize>> {
+    let sample = |ms: u64| ms as usize * (SAMPLE_RATE / 1_000);
+    let mut from = stretch.start;
+    let mut empty = Vec::new();
+    for (start, end) in lines
+        .iter()
+        .map(|line| (sample(line.start_ms), sample(line.end_ms)))
+        .chain([(stretch.end, stretch.end)])
+    {
+        let start = start.min(stretch.end);
+        if start.saturating_sub(from) >= MISSED {
+            empty.push(from..start);
+        }
+        from = from.max(end);
+    }
+    empty
+}
+
+/// `stretch` without the last sounds of the words before and after it. The recording's own start
+/// and end have no words beyond them.
+fn away_from_words(wav: &mut PcmWav, stretch: &Range<usize>) -> Result<Range<usize>, EngineError> {
+    let recording_end = wav.samples();
+    let mut quietest = |from: usize, count: usize| {
+        wav.read(from, count)
+            .map(|samples| from + quietest_cut(&samples, count, SAMPLE_RATE / 5))
+            .map_err(|_| EngineError::DecodeFailed)
+    };
+    let start = match stretch.start {
+        0 => 0,
+        start => quietest(start, EDGE)?,
+    };
+    let end = match stretch.end {
+        end if end == recording_end => end,
+        end => quietest(end - EDGE / 2, EDGE / 2)?,
+    };
+    Ok(start..end)
 }
 
 /// Which of the model's languages is spoken, or `None` when nobody speaks.
@@ -253,5 +358,83 @@ mod tests {
         let texts = lines.iter().map(|line| line.text.as_str());
         assert_eq!(texts.collect::<Vec<_>>(), ["你好。", "请看"]);
         assert!(heard(&[]).lines(0).is_empty());
+    }
+
+    /// A recording that is loud except in `quiet`.
+    fn recording(seconds: usize, quiet: &[Range<usize>]) -> PcmWav {
+        let samples = (0..seconds * SAMPLE_RATE).map(|index| {
+            let loud = !quiet.iter().any(|quiet| quiet.contains(&index));
+            i16::from(loud) * 9_000
+        });
+        let data = samples.flat_map(i16::to_le_bytes).collect::<Vec<_>>();
+        let mut bytes = b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0".to_vec();
+        bytes.extend((SAMPLE_RATE as u32).to_le_bytes());
+        bytes.extend((2 * SAMPLE_RATE as u32).to_le_bytes());
+        bytes.extend(b"\x02\0\x10\0data");
+        bytes.extend((data.len() as u32).to_le_bytes());
+        bytes.extend(data);
+        let file = tempfile::NamedTempFile::new().unwrap();
+        fs::write(file.path(), bytes).unwrap();
+        PcmWav::open(file.path()).unwrap()
+    }
+
+    fn line(start_ms: u64, end_ms: u64, text: &str) -> Segment {
+        Segment {
+            start_ms,
+            end_ms,
+            text: text.to_owned(),
+        }
+    }
+
+    #[test]
+    fn a_stretch_without_words_is_listened_to_again_until_nothing_more_is_found() {
+        let half = SAMPLE_RATE / 2;
+        // The pauses after the first line and before the last one.
+        let mut wav = recording(
+            30,
+            &[
+                21 * half..22 * half,
+                24 * SAMPLE_RATE + half..25 * SAMPLE_RATE,
+            ],
+        );
+        let first = vec![line(4_000, 10_000, "one"), line(25_000, 29_000, "four")];
+        let mut asked = Vec::new();
+        let lines = listen_again(&mut wav, first, |_, stretch| {
+            asked.push(stretch.clone());
+            Ok(match asked.len() {
+                1 => vec![
+                    line(10_600, 10_900, "the end of one"),
+                    line(18_000, 24_000, "three"),
+                ],
+                2 => vec![line(11_000, 16_500, "two")],
+                _ => Vec::new(),
+            })
+        })
+        .unwrap();
+
+        let texts = lines.iter().map(|line| line.text.as_str());
+        assert_eq!(
+            texts.collect::<Vec<_>>(),
+            ["one", "two", "three", "four"],
+            "in the order they were said, without the end of a word"
+        );
+        assert_eq!(asked.len(), 3, "{asked:?}");
+        assert!((21 * half..22 * half).contains(&asked[0].start));
+        assert!((49 * half..50 * half).contains(&asked[0].end));
+        assert_eq!(asked[2].start, 0, "nothing comes before the recording");
+    }
+
+    #[test]
+    fn times_the_model_got_wrong_do_not_keep_it_listening() {
+        let mut wav = recording(5, &[]);
+        let mut asked = 0;
+        for wrong in [line(9_000, 12_000, "late"), line(0, 1_000, "early")] {
+            listen_again(&mut wav, Vec::new(), |_, _| {
+                asked += 1;
+                assert!(asked < 20);
+                Ok(vec![wrong.clone()])
+            })
+            .unwrap();
+        }
     }
 }

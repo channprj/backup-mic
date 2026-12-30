@@ -420,29 +420,34 @@ fn the_bundled_model_detects_the_language_of_synthesized_speech() {
     let fixture = Fixture::new();
     let model = LocalModel::TinyAsr(path_from("BACKUP_MIC_TINY_ASR"));
     let mut engine = HelperEngine::new(fixture.executable.clone());
-    for (language, voice, sentence) in [
+    for (language, first, voice, sentence) in [
         (
             "ko",
+            "오늘",
             "Yuna",
             "오늘 회의에서 새로운 녹음기 백업 방법을 이야기했습니다.",
         ),
         (
             "en",
+            "talked",
             "Samantha",
             "We talked about a new way to back up the recorder today.",
         ),
         (
             "ja",
+            "今日",
             "Kyoko",
-            "今日の会議では、新しい録音機のバックアップ方法について話しました。",
+            "今日は会議を始めます。来週の予定について話しましょう。よろしくお願いします。",
         ),
         (
             "zh",
+            "今天",
             "Tingting",
             "今天的会议上，我们讨论了录音机的新备份方法。",
         ),
         (
             "ru",
+            "Сегодня",
             "Milena",
             "Сегодня на встрече мы говорили о новом способе копирования записей.",
         ),
@@ -463,7 +468,8 @@ fn the_bundled_model_detects_the_language_of_synthesized_speech() {
             .unwrap();
         println!("{language}: {:?}", text(&transcript));
         assert_eq!(transcript.language.as_deref(), Some(language));
-        assert!(!transcript.segments.is_empty());
+        let heard = text(&transcript);
+        assert!(heard.contains(first), "the start is missing: {heard}");
     }
 }
 
