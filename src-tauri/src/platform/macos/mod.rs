@@ -13,12 +13,16 @@ use std::{
         mpsc::{Sender, sync_channel},
     },
     thread::{self, JoinHandle},
+    time::Duration,
 };
+
+use core_foundation::runloop::CFRunLoop;
 
 use super::device_registry::NativeDiskEvent;
 
 pub struct DiskArbitrationMonitor {
     stop: Arc<AtomicBool>,
+    run_loop: CFRunLoop,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -36,9 +40,10 @@ impl DiskArbitrationMonitor {
                 }
             })
             .map_err(|error| error.to_string())?;
-        ready_receiver.recv().map_err(|error| error.to_string())??;
+        let run_loop = ready_receiver.recv().map_err(|error| error.to_string())??;
         Ok(Self {
             stop,
+            run_loop,
             thread: Some(thread),
         })
     }
@@ -48,6 +53,12 @@ impl Drop for DiskArbitrationMonitor {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(thread) = self.thread.take() {
+            // A stop reaches only a run loop that is already running, and the thread may not
+            // have entered it yet, so the stop is repeated until the thread is gone.
+            while !thread.is_finished() {
+                self.run_loop.stop();
+                thread::sleep(Duration::from_millis(1));
+            }
             let _ = thread.join();
         }
     }
@@ -55,7 +66,7 @@ impl Drop for DiskArbitrationMonitor {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashSet, path::PathBuf, sync::mpsc, time::Duration};
+    use std::{collections::HashSet, path::PathBuf, sync::mpsc};
 
     use backup_core::{
         device::{DeviceMatch, match_volume},
@@ -66,6 +77,22 @@ mod tests {
     use crate::platform::device_registry::{DeviceRegistry, VolumeLifecycleEvent};
 
     use super::*;
+
+    #[test]
+    fn dropping_the_monitor_ends_its_blocked_run_loop() {
+        let (done_sender, done) = mpsc::channel();
+        thread::spawn(move || {
+            // Dropping right after the start also covers a stop that beats the run loop.
+            for _ in 0..20 {
+                let (sender, _receiver) = mpsc::channel();
+                drop(DiskArbitrationMonitor::start(sender).unwrap());
+            }
+            done_sender.send(()).unwrap();
+        });
+
+        done.recv_timeout(Duration::from_secs(10))
+            .expect("a dropped monitor must not stay blocked");
+    }
 
     #[test]
     #[ignore = "requires a connected DJI Mic transmitter volume"]

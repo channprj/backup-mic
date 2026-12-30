@@ -17,13 +17,13 @@ use std::{
 
 use core_foundation::{
     base::TCFType, boolean::CFBoolean, dictionary::CFDictionary, number::CFNumber,
-    string::CFString, url::CFURL, uuid::CFUUID,
+    runloop::CFRunLoop, string::CFString, url::CFURL, uuid::CFUUID,
 };
 use core_foundation_sys::{
     array::CFArrayRef,
     base::{CFRelease, CFTypeRef, kCFAllocatorDefault},
     dictionary::CFDictionaryRef,
-    runloop::{CFRunLoopGetCurrent, CFRunLoopRef, CFRunLoopRunInMode, kCFRunLoopDefaultMode},
+    runloop::{CFRunLoopRef, kCFRunLoopDefaultMode},
     string::CFStringRef,
     uuid::CFUUIDCreateString,
 };
@@ -86,7 +86,7 @@ struct CallbackContext {
 pub(super) fn run(
     sender: Sender<NativeDiskEvent>,
     stop: Arc<AtomicBool>,
-    ready: &SyncSender<Result<(), String>>,
+    ready: &SyncSender<Result<CFRunLoop, String>>,
 ) -> Result<(), String> {
     // SAFETY: Every pointer passed to Disk Arbitration is valid for the whole
     // scheduled run-loop lifetime. Cleanup happens only after unscheduling.
@@ -95,7 +95,8 @@ pub(super) fn run(
         if session.is_null() {
             return Err("DASessionCreate returned null".to_owned());
         }
-        let run_loop = CFRunLoopGetCurrent();
+        let current = CFRunLoop::get_current();
+        let run_loop = current.as_concrete_TypeRef();
         let context = Box::into_raw(Box::new(CallbackContext { sender }));
         DARegisterDiskAppearedCallback(session, ptr::null(), disk_appeared, context.cast());
         DARegisterDiskDescriptionChangedCallback(
@@ -107,9 +108,10 @@ pub(super) fn run(
         );
         DARegisterDiskDisappearedCallback(session, ptr::null(), disk_disappeared, context.cast());
         DASessionScheduleWithRunLoop(session, run_loop, kCFRunLoopDefaultMode);
-        let _ = ready.send(Ok(()));
+        let _ = ready.send(Ok(current.clone()));
+        // Sleeps until Disk Arbitration has something to report or the owner stops the loop.
         while !stop.load(Ordering::SeqCst) {
-            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.25, 0);
+            CFRunLoop::run_current();
         }
         DASessionUnscheduleFromRunLoop(session, run_loop, kCFRunLoopDefaultMode);
         CFRelease(session.cast::<c_void>() as CFTypeRef);
