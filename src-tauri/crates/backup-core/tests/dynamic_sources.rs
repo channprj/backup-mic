@@ -43,6 +43,7 @@ fn recording(id: &str, source: &SourceId, run_id: &str, destination: &str) -> Ve
         retired_session_relative_path: None,
         verified_at: "2026-08-10T01:00:00Z".to_owned(),
         backup_run_id: run_id.to_owned(),
+        archive_root: None,
     }
 }
 

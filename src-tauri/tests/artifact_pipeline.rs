@@ -162,6 +162,7 @@ fn wav_recording(destination: &Path, ledger: &mut Ledger) -> VerifiedRecording {
         retired_session_relative_path: None,
         verified_at: "2026-08-09T00:01:00Z".to_owned(),
         backup_run_id: "run".to_owned(),
+        archive_root: None,
     };
     ledger.commit_verified_recording(&recording).unwrap();
     recording

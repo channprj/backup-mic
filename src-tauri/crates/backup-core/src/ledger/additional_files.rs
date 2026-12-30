@@ -47,8 +47,8 @@ impl Ledger {
                 r#"INSERT INTO additional_files(
                      id, source_id, source_relative_path, source_size, source_mtime_ns,
                      source_sha256, artifact_relative_path, artifact_size, artifact_sha256,
-                     classification, backup_run_id
-                   ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)"#,
+                     classification, backup_run_id, archive_root
+                   ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)"#,
                 params![
                     file.id,
                     file.source_id.as_str(),
@@ -61,6 +61,7 @@ impl Ledger {
                     file.artifact_sha256,
                     file.classification.storage_name(),
                     file.backup_run_id,
+                    file.archive_root.as_deref().map(path_text).transpose()?,
                 ],
             )
             .map_err(CoreError::Ledger)?;
@@ -76,7 +77,8 @@ impl Ledger {
             .query_row(
                 r#"SELECT id, source_id, source_relative_path, source_size, source_mtime_ns,
                           source_sha256, artifact_relative_path, artifact_size,
-                          artifact_sha256, classification, backup_run_id
+                          artifact_sha256, classification, backup_run_id,
+                          archive_root
                    FROM additional_files WHERE id = ?1"#,
                 [id],
                 row_to_verified_additional_file,
@@ -95,7 +97,8 @@ impl Ledger {
             .prepare(
                 r#"SELECT id, source_id, source_relative_path, source_size, source_mtime_ns,
                           source_sha256, artifact_relative_path, artifact_size,
-                          artifact_sha256, classification, backup_run_id
+                          artifact_sha256, classification, backup_run_id,
+                          archive_root
                    FROM additional_files
                    ORDER BY artifact_relative_path, id"#,
             )
@@ -167,7 +170,8 @@ impl Ledger {
             .query_row(
                 r#"SELECT id, source_id, source_relative_path, source_size, source_mtime_ns,
                           source_sha256, artifact_relative_path, artifact_size,
-                          artifact_sha256, classification, backup_run_id
+                          artifact_sha256, classification, backup_run_id,
+                          archive_root
                    FROM additional_files
                    WHERE source_id = ?1 AND source_relative_path = ?2
                      AND source_size = ?3 AND source_mtime_ns = ?4 AND source_sha256 = ?5"#,
@@ -203,7 +207,8 @@ impl Ledger {
             .query_row(
                 r#"SELECT id, source_id, source_relative_path, source_size, source_mtime_ns,
                           source_sha256, artifact_relative_path, artifact_size,
-                          artifact_sha256, classification, backup_run_id
+                          artifact_sha256, classification, backup_run_id,
+                          archive_root
                    FROM additional_files
                    WHERE source_id = ?1 AND source_relative_path = ?2
                      AND source_size = ?3 AND source_mtime_ns = ?4"#,
@@ -233,7 +238,8 @@ impl Ledger {
             .prepare(
                 r#"SELECT id, source_id, source_relative_path, source_size, source_mtime_ns,
                           source_sha256, artifact_relative_path, artifact_size,
-                          artifact_sha256, classification, backup_run_id
+                          artifact_sha256, classification, backup_run_id,
+                          archive_root
                    FROM additional_files
                    WHERE source_id = ?1 AND backup_run_id = ?2
                    ORDER BY source_relative_path, id"#,
@@ -263,7 +269,7 @@ impl Ledger {
                           artifact_codec, artifact_sample_rate_hz, artifact_channel_count,
                           artifact_valid_frames, artifact_duration_micros, conversion_status,
                           conversion_error_code, retirement_status,
-                          retired_session_relative_path
+                          retired_session_relative_path, archive_root
                    FROM recordings
                    WHERE artifact_format = 'wav'
                    ORDER BY destination_relative_path, id"#,
@@ -288,7 +294,7 @@ impl Ledger {
                           artifact_codec, artifact_sample_rate_hz, artifact_channel_count,
                           artifact_valid_frames, artifact_duration_micros, conversion_status,
                           conversion_error_code, retirement_status,
-                          retired_session_relative_path
+                          retired_session_relative_path, archive_root
                    FROM recordings
                    WHERE source_id = ?1 AND artifact_format = 'wav'
                      AND IFNULL(conversion_error_code, '') != 'header_only_wav'
@@ -396,6 +402,7 @@ pub(super) fn additional_file_evidence_matches(
         && existing.artifact_size == candidate.artifact_size
         && existing.artifact_sha256 == candidate.artifact_sha256
         && existing.classification == candidate.classification
+        && existing.archive_root == candidate.archive_root
 }
 
 pub(super) fn row_to_verified_additional_file(
@@ -437,5 +444,6 @@ pub(super) fn row_to_verified_additional_file(
         artifact_sha256: row.get(8)?,
         classification,
         backup_run_id: row.get(10)?,
+        archive_root: row.get::<_, Option<String>>(11)?.map(PathBuf::from),
     })
 }

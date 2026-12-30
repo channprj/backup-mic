@@ -208,6 +208,7 @@ pub fn prepare_backup_item_observed(
         retired_session_relative_path: None,
         verified_at: context.verified_at.to_owned(),
         backup_run_id: context.backup_run_id.to_owned(),
+        archive_root: None,
     })
 }
 
@@ -329,6 +330,7 @@ pub fn execute_additional_file_copy(
         artifact_sha256: artifact_digest.sha256,
         classification: source.classification,
         backup_run_id: context.backup_run_id.to_owned(),
+        archive_root: None,
     })
 }
 

@@ -149,6 +149,7 @@ fn recording(
         verified_at: "2026-08-10T00:00:01Z".to_owned(),
         backup_run_id: "layout-run".to_owned(),
         artifact,
+        archive_root: None,
     }
 }
 
@@ -231,6 +232,7 @@ fn extras_collisions_repairs_and_mismatches_are_safe_and_idempotent() {
             artifact_sha256: extra_artifact.sha256,
             classification: AdditionalFileClass::Other,
             backup_run_id: "layout-run".to_owned(),
+            archive_root: None,
         })
         .unwrap();
 

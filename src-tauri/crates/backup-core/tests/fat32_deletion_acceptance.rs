@@ -200,6 +200,7 @@ fn moves_a_whole_session_to_recoverable_trash_on_an_isolated_fat32_volume() {
                 retired_session_relative_path: None,
                 verified_at: "2026-08-09T00:01:00Z".to_owned(),
                 backup_run_id: RUN_ID.to_owned(),
+                archive_root: None,
             })
             .unwrap();
         candidates.push(candidate);
@@ -242,6 +243,7 @@ fn moves_a_whole_session_to_recoverable_trash_on_an_isolated_fat32_volume() {
                 artifact_sha256: artifact_digest.sha256,
                 classification: additional.classification,
                 backup_run_id: RUN_ID.to_owned(),
+                archive_root: None,
             })
             .unwrap();
         additional_candidates.push(candidate);

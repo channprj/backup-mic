@@ -120,6 +120,7 @@ fn fixture() -> Fixture {
                 retired_session_relative_path: None,
                 verified_at: "2026-08-10T00:01:00Z".to_owned(),
                 backup_run_id: RUN.to_owned(),
+                archive_root: None,
             })
             .unwrap();
         recordings.push(DeletionCandidate {
@@ -174,6 +175,7 @@ fn fixture() -> Fixture {
                 artifact_sha256: digest.sha256.clone(),
                 classification,
                 backup_run_id: RUN.to_owned(),
+                archive_root: None,
             })
             .unwrap();
         additional_files.push(AdditionalDeletionCandidate {

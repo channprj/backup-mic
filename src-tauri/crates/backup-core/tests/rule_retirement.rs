@@ -491,6 +491,7 @@ fn fixture(session: bool) -> Fixture {
                 retired_session_relative_path: None,
                 verified_at: STARTED_AT.to_owned(),
                 backup_run_id: "backup-run".to_owned(),
+                archive_root: None,
             })
             .unwrap();
         candidates.push(DeletionCandidate {

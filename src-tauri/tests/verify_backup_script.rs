@@ -108,6 +108,7 @@ fn independent_verifier_checks_complete_cohort_raw_extras_and_privacy_safe_failu
             retired_session_relative_path: None,
             verified_at: "2026-08-10T00:01:00Z".to_owned(),
             backup_run_id: RUN_ID.to_owned(),
+            archive_root: None,
         };
         ledger.commit_verified_recording(&recording).unwrap();
         wav_recordings.push(recording);
@@ -271,6 +272,7 @@ fn commit_additional(
             artifact_sha256: artifact_digest.sha256,
             classification,
             backup_run_id: RUN_ID.to_owned(),
+            archive_root: None,
         })
         .unwrap();
     artifact_relative

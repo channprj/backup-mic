@@ -250,6 +250,7 @@ fn foundation_moves_only_the_requested_generic_session_on_the_isolated_fat32_fix
             retired_session_relative_path: None,
             verified_at: "2026-08-10T00:01:00Z".to_owned(),
             backup_run_id: "fat32-zoom-run".to_owned(),
+            archive_root: None,
         })
         .unwrap();
     ledger

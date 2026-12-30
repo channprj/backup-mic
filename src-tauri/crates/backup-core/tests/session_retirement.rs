@@ -112,6 +112,7 @@ fn fixture() -> Fixture {
                 retired_session_relative_path: None,
                 verified_at: "2026-08-09T00:01:00Z".to_owned(),
                 backup_run_id: "backup-run".to_owned(),
+                archive_root: None,
             })
             .unwrap();
         candidates.push(DeletionCandidate {
@@ -397,6 +398,7 @@ fn an_empty_legacy_session_moves_only_with_exact_ledger_evidence() {
             retired_session_relative_path: None,
             verified_at: "2026-08-09T00:01:00Z".to_owned(),
             backup_run_id: "backup-run".to_owned(),
+            archive_root: None,
         })
         .unwrap();
     let trash = FakeTrash::new();

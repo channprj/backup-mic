@@ -137,6 +137,7 @@ impl Fixture {
                 retired_session_relative_path: Some("TX_MIC001_20260810_155045".into()),
                 verified_at: "2026-08-12T00:01:00Z".to_owned(),
                 backup_run_id: "recovery-run".to_owned(),
+                archive_root: None,
             })
             .unwrap();
         Self {

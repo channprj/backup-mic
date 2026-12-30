@@ -92,6 +92,7 @@ fn verified_transmitter_artifact_moves_into_the_shared_date_folder() {
             retired_session_relative_path: None,
             verified_at: "2026-08-10T00:00:01Z".to_owned(),
             backup_run_id: "run-1".to_owned(),
+            archive_root: None,
         })
         .unwrap();
 

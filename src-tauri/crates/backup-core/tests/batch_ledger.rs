@@ -51,6 +51,7 @@ fn wav_recording(
         retired_session_relative_path: None,
         verified_at: "2026-08-10T00:00:10Z".to_owned(),
         backup_run_id: "run-1".to_owned(),
+        archive_root: None,
     }
 }
 
@@ -101,6 +102,7 @@ fn batch_barrier_and_additional_file_evidence_survive_reopen() {
         artifact_sha256: "c".repeat(64),
         classification: AdditionalFileClass::M4a,
         backup_run_id: "run-1".to_owned(),
+        archive_root: Some("/archive/before".into()),
     };
     ledger
         .begin_batch_run(
@@ -353,4 +355,33 @@ fn a_header_only_wav_finishes_the_barrier_and_survives_reuse() {
         ledger.mark_header_only_wav("real"),
         Err(CoreError::InvalidRequest)
     ));
+}
+
+#[test]
+fn a_recording_keeps_the_folder_its_backup_is_in() {
+    let directory = tempdir().unwrap();
+    let mut ledger = Ledger::open(directory.path().join("ledger.sqlite3")).unwrap();
+    let source_id = test_source(&mut ledger);
+    let preferences = FrozenPreferences {
+        automatic_backup: true,
+        m4a_conversion: false,
+        automatic_trash: false,
+    };
+    ledger
+        .begin_batch_run("run-1", &source_id, "2026-08-10T00:00:00Z", 4, preferences)
+        .unwrap();
+    let mut elsewhere = wav_recording("elsewhere", &source_id, "TX01_MIC001.wav", 'a');
+    elsewhere.archive_root = Some("/archive/before".into());
+    ledger.commit_verified_recording(&elsewhere).unwrap();
+    assert_eq!(ledger.verified_recordings().unwrap(), [elsewhere.clone()]);
+
+    elsewhere.archive_root = None;
+    assert!(matches!(
+        ledger.commit_verified_recording(&elsewhere),
+        Err(CoreError::LedgerCorrupt)
+    ));
+    ledger
+        .replace_verified_recording_from_fresh_copy(&elsewhere)
+        .unwrap();
+    assert_eq!(ledger.verified_recordings().unwrap(), [elsewhere]);
 }

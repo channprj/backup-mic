@@ -41,4 +41,6 @@ pub struct VerifiedAdditionalFile {
     pub artifact_sha256: String,
     pub classification: AdditionalFileClass,
     pub backup_run_id: String,
+    /// The backup folder the file is in, when that is not the current one.
+    pub archive_root: Option<PathBuf>,
 }

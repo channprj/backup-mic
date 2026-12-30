@@ -1005,6 +1005,7 @@ fn a_rule_backup_migrates_verified_dji_artifacts_before_reuse_planning() {
                 retired_session_relative_path: None,
                 verified_at: "2026-08-14T00:00:01Z".to_owned(),
                 backup_run_id: "dji-migration-run".to_owned(),
+                archive_root: None,
             })
             .unwrap();
     }

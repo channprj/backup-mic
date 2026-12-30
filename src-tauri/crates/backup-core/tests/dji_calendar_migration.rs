@@ -234,6 +234,7 @@ fn recording(
         verified_at: "2026-08-14T00:00:01Z".to_owned(),
         backup_run_id: run_id.to_owned(),
         artifact,
+        archive_root: None,
     }
 }
 

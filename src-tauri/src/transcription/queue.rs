@@ -349,6 +349,7 @@ mod tests {
             retired_session_relative_path: None,
             verified_at: verified_at.to_owned(),
             backup_run_id: "run".to_owned(),
+            archive_root: None,
         }
     }
 

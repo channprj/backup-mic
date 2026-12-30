@@ -484,6 +484,7 @@ mod tests {
             retired_session_relative_path: None,
             verified_at: "2026-10-20T16:13:42Z".to_owned(),
             backup_run_id: "run".to_owned(),
+            archive_root: None,
         }
     }
 

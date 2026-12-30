@@ -40,6 +40,8 @@ pub struct VerifiedRecording {
     pub retired_session_relative_path: Option<PathBuf>,
     pub verified_at: String,
     pub backup_run_id: String,
+    /// The backup folder the file is in, when that is not the current one.
+    pub archive_root: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

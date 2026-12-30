@@ -615,6 +615,7 @@ fn artifact_and_preferences_reject_invalid_m4a_audio_properties_before_sqlite() 
         retired_session_relative_path: None,
         verified_at: "2026-08-09T00:01:00Z".to_owned(),
         backup_run_id: "run-m4a".to_owned(),
+        archive_root: None,
     };
 
     assert!(matches!(

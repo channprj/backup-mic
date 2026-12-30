@@ -33,6 +33,11 @@ impl Ledger {
             .as_deref()
             .map(path_text)
             .transpose()?;
+        let archive_root = recording
+            .archive_root
+            .as_deref()
+            .map(path_text)
+            .transpose()?;
         let audio = recording.artifact.audio.as_ref();
         let transaction = self.connection.transaction().map_err(CoreError::Ledger)?;
         let existing = transaction
@@ -42,7 +47,7 @@ impl Ledger {
                           artifact_channel_count, artifact_valid_frames,
                           artifact_duration_micros, conversion_status,
                           conversion_error_code, retirement_status,
-                          retired_session_relative_path
+                          retired_session_relative_path, archive_root
                    FROM recordings
                    WHERE source_id = ?1 AND source_relative_path = ?2
                      AND source_size = ?3 AND source_mtime_ns = ?4 AND source_sha256 = ?5"#,
@@ -69,6 +74,7 @@ impl Ledger {
                         row.get::<_, Option<String>>(11)?,
                         row.get::<_, String>(12)?,
                         row.get::<_, Option<String>>(13)?,
+                        row.get::<_, Option<String>>(14)?,
                     ))
                 },
             )
@@ -89,6 +95,7 @@ impl Ledger {
             existing_conversion_error,
             existing_retirement,
             existing_retired_session,
+            existing_archive_root,
         )) = existing
         {
             let keeps_header_only_mark = existing_conversion_error.as_deref()
@@ -111,6 +118,7 @@ impl Ledger {
                     && !keeps_header_only_mark)
                 || parse_retirement_status(&existing_retirement)? != recording.retirement_status
                 || existing_retired_session.as_deref() != retired_session_relative_path
+                || existing_archive_root.as_deref() != archive_root
             {
                 return Err(CoreError::LedgerCorrupt);
             }
@@ -137,10 +145,11 @@ impl Ledger {
                          destination_sha256, verified_at, backup_run_id, artifact_format,
                          artifact_codec, artifact_sample_rate_hz, artifact_channel_count,
                          artifact_valid_frames, artifact_duration_micros, conversion_status,
-                         conversion_error_code, retirement_status, retired_session_relative_path
+                         conversion_error_code, retirement_status, retired_session_relative_path,
+                         archive_root
                        ) VALUES (
                          ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
-                         ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21
+                         ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22
                        )"#,
                     params![
                         recording.id,
@@ -164,6 +173,7 @@ impl Ledger {
                         recording.conversion_error_code,
                         retirement_status_name(recording.retirement_status),
                         retired_session_relative_path,
+                        archive_root,
                     ],
                 )
                 .map_err(CoreError::Ledger)?;
@@ -182,7 +192,7 @@ impl Ledger {
                           artifact_codec, artifact_sample_rate_hz, artifact_channel_count,
                           artifact_valid_frames, artifact_duration_micros, conversion_status,
                           conversion_error_code, retirement_status,
-                          retired_session_relative_path
+                          retired_session_relative_path, archive_root
                    FROM recordings WHERE id = ?1"#,
                 [id],
                 row_to_verified_recording,
@@ -201,7 +211,7 @@ impl Ledger {
                           artifact_codec, artifact_sample_rate_hz, artifact_channel_count,
                           artifact_valid_frames, artifact_duration_micros, conversion_status,
                           conversion_error_code, retirement_status,
-                          retired_session_relative_path
+                          retired_session_relative_path, archive_root
                    FROM recordings
                    ORDER BY destination_relative_path, id"#,
             )
@@ -231,7 +241,7 @@ impl Ledger {
                           artifact_codec, artifact_sample_rate_hz, artifact_channel_count,
                           artifact_valid_frames, artifact_duration_micros, conversion_status,
                           conversion_error_code, retirement_status,
-                          retired_session_relative_path
+                          retired_session_relative_path, archive_root
                    FROM recordings
                    WHERE source_id = ?1 AND backup_run_id = ?2
                    ORDER BY source_relative_path, id"#,
@@ -310,7 +320,7 @@ impl Ledger {
                           artifact_codec, artifact_sample_rate_hz, artifact_channel_count,
                           artifact_valid_frames, artifact_duration_micros, conversion_status,
                           conversion_error_code, retirement_status,
-                          retired_session_relative_path
+                          retired_session_relative_path, archive_root
                    FROM recordings
                    WHERE source_id = ?1 AND source_relative_path = ?2
                      AND source_size = ?3 AND source_mtime_ns = ?4
@@ -347,7 +357,7 @@ impl Ledger {
                           artifact_codec, artifact_sample_rate_hz, artifact_channel_count,
                           artifact_valid_frames, artifact_duration_micros, conversion_status,
                           conversion_error_code, retirement_status,
-                          retired_session_relative_path
+                          retired_session_relative_path, archive_root
                    FROM recordings
                    WHERE source_id = ?1 AND source_relative_path = ?2
                      AND source_size = ?3 AND source_mtime_ns = ?4"#,
@@ -385,6 +395,7 @@ impl Ledger {
             || recording.conversion_error_code.is_some()
             || recording.retirement_status != RetirementStatus::Present
             || recording.retired_session_relative_path.is_some()
+            || recording.archive_root.is_some()
         {
             return Err(CoreError::InvalidRequest);
         }
@@ -421,7 +432,8 @@ impl Ledger {
                        conversion_status = 'not_required', conversion_error_code = NULL,
                        retirement_status = 'present', retired_session_relative_path = NULL,
                        superseded_wav_relative_path = NULL, superseded_wav_size = NULL,
-                       superseded_wav_sha256 = NULL, superseded_wav_retirement_status = 'none'
+                       superseded_wav_sha256 = NULL, superseded_wav_retirement_status = 'none',
+                       archive_root = NULL
                    WHERE id = ?6 AND source_id = ?7 AND source_relative_path = ?8
                      AND source_size = ?9 AND source_mtime_ns = ?10
                      AND source_sha256 = ?11"#,
@@ -900,5 +912,6 @@ pub(super) fn row_to_verified_recording(
         conversion_error_code: row.get(18)?,
         retirement_status,
         retired_session_relative_path: row.get::<_, Option<String>>(20)?.map(PathBuf::from),
+        archive_root: row.get::<_, Option<String>>(21)?.map(PathBuf::from),
     })
 }
