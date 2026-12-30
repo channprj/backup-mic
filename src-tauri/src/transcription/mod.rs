@@ -283,8 +283,11 @@ impl TranscriptionService {
     /// Blocking: it asks the server about the key first.
     pub fn save_server_key(&self, key: &str) -> Result<(), KeyError> {
         let key = key.trim();
+        self.inner.server.check_key(key)?;
+        // Before the key is saved, or the sign-in could still put its own in place of it.
+        self.cancel_sign_in();
         let issued = self.issued_server_key();
-        self.inner.server.save_key(key)?;
+        self.inner.server.keychain.save(key)?;
         *self.inner.server_key.lock() = Some(ServerKeyDto::Saved);
         self.forget_server_account()?;
         self.request_run();
@@ -295,6 +298,7 @@ impl TranscriptionService {
     /// Forgets the API key and stops a recording being sent with it. Blocking: a key that a
     /// sign-in issued is deleted on the server too.
     pub fn delete_server_key(&self) -> Result<(), KeyError> {
+        self.cancel_sign_in();
         let issued = self.issued_server_key();
         self.inner.server.keychain.delete()?;
         *self.inner.server_key.lock() = Some(ServerKeyDto::Missing);
@@ -1018,6 +1022,27 @@ mod tests {
             Some("person@example.com")
         );
         assert!(service.snapshot().server_model.signing_in);
+    }
+
+    #[test]
+    fn a_key_that_is_entered_or_deleted_ends_the_open_sign_in() {
+        let (service, _root) = service();
+        let cancel = open_sign_in(&service);
+        assert_eq!(service.save_server_key(" short "), Err(KeyError::Rejected));
+        assert!(service.snapshot().server_model.signing_in);
+        assert!(!cancel.load(Ordering::SeqCst), "that key changed nothing");
+
+        service.save_server_key(KEY).unwrap();
+        assert!(!service.snapshot().server_model.signing_in);
+        assert!(cancel.load(Ordering::SeqCst));
+        service.finish_sign_in(&cancel, Err(SignInError::Cancelled));
+        assert_eq!(message_code(&service), None);
+        assert_eq!(service.server_key(), ServerKeyDto::Saved);
+
+        let cancel = open_sign_in(&service);
+        service.delete_server_key().unwrap();
+        assert!(!service.snapshot().server_model.signing_in);
+        assert!(cancel.load(Ordering::SeqCst));
     }
 
     #[test]

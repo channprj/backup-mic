@@ -526,11 +526,13 @@ async fn change_key(
     change: impl FnOnce(&TranscriptionService) -> Result<(), KeyError> + Send + 'static,
 ) -> CommandResult {
     let worker = service.clone();
-    tauri::async_runtime::spawn_blocking(move || change(&worker))
+    let changed = tauri::async_runtime::spawn_blocking(move || change(&worker))
         .await
-        .unwrap_or(Err(KeyError::Storage))
-        .map_err(|error| adapter(service, operation, "server_key", error.message_code()))?;
-    Ok(service.publish(app))
+        .unwrap_or(Err(KeyError::Storage));
+    // Even when it failed, because an open sign-in is over by then.
+    let snapshot = service.publish(app);
+    changed.map_err(|error| adapter(service, operation, "server_key", error.message_code()))?;
+    Ok(snapshot)
 }
 
 fn set_folder(
