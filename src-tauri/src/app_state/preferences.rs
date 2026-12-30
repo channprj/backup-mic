@@ -8,8 +8,8 @@ use backup_core::preferences::{BackupPreferences, PreferenceFlag, PreferenceLimi
 
 use crate::dto::{AppSnapshotDto, ArtifactFormatDto, RetirementModeDto};
 
-use super::AppState;
 use super::presentation::clear_retirement_authority;
+use super::{AppState, RuntimeState};
 
 impl AppState {
     pub fn automatic_backup_enabled(&self) -> bool {
@@ -81,21 +81,30 @@ impl AppState {
         runtime.snapshot.settings.automatic_trash = preferences.automatic_trash;
         runtime.snapshot.settings.free_space_reserve_gib = preferences.free_space_reserve_gib;
         runtime.snapshot.settings.rescan_interval_seconds = preferences.rescan_interval_seconds;
-        runtime.snapshot.artifact_format = if preferences.m4a_conversion {
-            ArtifactFormatDto::M4a
-        } else {
-            ArtifactFormatDto::Wav
-        };
-        runtime.snapshot.retirement_mode = if preferences.automatic_trash {
-            RetirementModeDto::Automatic
-        } else {
-            RetirementModeDto::Manual
-        };
+        let active = self.operation_is_active();
+        if !active {
+            show_run_options(&mut runtime);
+        }
         if !preferences.m4a_conversion {
             clear_retirement_authority(&mut runtime);
         }
-        runtime.snapshot.setting_applies_next_run = self.operation_is_active();
+        runtime.snapshot.setting_applies_next_run = active;
         runtime.snapshot.revision = runtime.snapshot.revision.saturating_add(1);
         runtime.snapshot.clone()
     }
+}
+
+/// Shows what a run started now would do. A run in progress keeps showing its own options, because
+/// it finishes with the preferences it started with.
+pub(crate) fn show_run_options(runtime: &mut RuntimeState) {
+    runtime.snapshot.artifact_format = if runtime.preferences.m4a_conversion {
+        ArtifactFormatDto::M4a
+    } else {
+        ArtifactFormatDto::Wav
+    };
+    runtime.snapshot.retirement_mode = if runtime.preferences.automatic_trash {
+        RetirementModeDto::Automatic
+    } else {
+        RetirementModeDto::Manual
+    };
 }

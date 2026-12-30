@@ -56,10 +56,6 @@ export function useSettingsPersistence(snapshot: AppSnapshot, actions: BackupAct
         if (persisted.revision < current.revision) return current;
         return {
           ...persisted,
-          artifact_format:
-            key === "m4a_conversion" ? persisted.artifact_format : current.artifact_format,
-          retirement_mode:
-            key === "automatic_trash" ? persisted.retirement_mode : current.retirement_mode,
           settings: {
             ...current.settings,
             [key]: persisted.settings[key],
@@ -87,8 +83,6 @@ export function useSettingsPersistence(snapshot: AppSnapshot, actions: BackupAct
       const persisted = await actions.chooseDestination();
       setViewSnapshot((current) => ({
         ...persisted,
-        artifact_format: current.artifact_format,
-        retirement_mode: current.retirement_mode,
         settings: current.settings,
       }));
       if (persisted.destination_display && persisted.destination_display !== previousDisplay) {

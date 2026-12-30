@@ -16,7 +16,7 @@ use time::OffsetDateTime;
 
 use crate::app_state::{
     AppState, OperationGuard, SNAPSHOT_EVENT, clear_run_progress, loggable_label, publish_locked,
-    update_source,
+    show_run_options, update_source,
 };
 use crate::clock;
 use crate::dto::ProgressDto;
@@ -230,6 +230,7 @@ pub(super) fn run_backup(
         runtime.snapshot.error = None;
         runtime.snapshot.failure_stage = None;
         runtime.snapshot.setting_applies_next_run = true;
+        show_run_options(&mut runtime);
         clear_run_progress(&mut runtime.snapshot);
         for source in &matched {
             update_source(

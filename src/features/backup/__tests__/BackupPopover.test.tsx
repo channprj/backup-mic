@@ -295,11 +295,73 @@ describe("BackupPopover", () => {
     expect(announced("50 MB / 100 MB")).toBe("off");
   });
 
-  it("ticks every step while a finished backup is being recorded", () => {
-    renderPopover({ ...copying, phase: "verifying", current_stage: null });
+  const ticks = () =>
+    within(screen.getByLabelText("백업 단계"))
+      .getAllByRole("listitem")
+      .map((step) => step.querySelector(".lucide-check") !== null);
+  const finishing = {
+    ...copying,
+    phase: "verifying" as const,
+    current_stage: null,
+    overall_progress: {
+      ...copying.overall_progress,
+      verified_files: copying.overall_progress.total_files,
+    },
+  };
+
+  it("ticks the finished steps while the backup is being recorded", () => {
+    const { unmount } = renderPopover(finishing);
     expect(screen.getByText("백업을 마무리하는 중")).toBeInTheDocument();
-    const steps = within(screen.getByLabelText("백업 단계")).getAllByRole("listitem");
-    expect(steps.map((step) => step.querySelector(".lucide-check") !== null)).toEqual([true, true]);
+    expect(ticks()).toEqual([true, true]);
+    unmount();
+
+    // The Trash follows only when a recorder is ready for it; here it was never reached.
+    renderPopover({ ...finishing, retirement_mode: "automatic" });
+    expect(ticks()).toEqual([true, true, false, false]);
+  });
+
+  it("ticks nothing that a recorder missed", () => {
+    renderPopover({
+      ...finishing,
+      sources: [{ ...copying.sources[0], phase: "partial_failure", progress: emptyProgress }],
+    });
+    expect(ticks()).toEqual([false, false]);
+  });
+
+  it("keeps one title and step while several recorders take turns", () => {
+    const second = { ...copying.sources[0], source_id: "2nd", volume_name: "ZOOM_TEST" };
+    const shown = (["copy", "conversion", "copy", "conversion"] as const).map(
+      (current_stage, index) => {
+        const { unmount } = renderPopover({
+          ...copying,
+          current_stage,
+          overall_progress: {
+            ...copying.overall_progress,
+            verified_files: [0, 3, 3, 6][index],
+            total_files: 6,
+          },
+          sources: [copying.sources[0], second],
+        });
+        expect(screen.getByText("녹음기를 차례로 백업하는 중")).toBeInTheDocument();
+        const steps = screen.getByLabelText("백업 단계").innerHTML;
+        unmount();
+        return steps;
+      },
+    );
+    expect(new Set(shown).size).toBe(1);
+  });
+
+  it("says which recorder failed while the others are still backed up", () => {
+    renderPopover({
+      ...copying,
+      sources: [
+        { ...copying.sources[0], phase: "partial_failure", progress: emptyProgress },
+        { ...copying.sources[0], source_id: "2nd", volume_name: "ZOOM_TEST" },
+      ],
+    });
+    expect(screen.getByText("DJI Mic Mini 2S · 확인 필요")).toBeInTheDocument();
+    expect(screen.queryByRole("progressbar", { name: "MIC_TX 백업 진행률" })).toBeNull();
+    expect(screen.getByRole("progressbar", { name: "ZOOM_TEST 백업 진행률" })).toBeInTheDocument();
   });
 
   it("keeps counting when a recorder is plugged in during a backup", () => {

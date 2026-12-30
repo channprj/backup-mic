@@ -44,19 +44,26 @@ export function isFinishing(snapshot: AppSnapshot) {
   return snapshot.phase === "verifying" && snapshot.current_stage === null;
 }
 
+const turnsTitle = "녹음기를 차례로 백업하는 중";
+
+/** Whether several recorders take turns, each being copied and then converted. */
+export function takesTurns(snapshot: AppSnapshot) {
+  return snapshot.sources.filter((source) => source.mounted).length > 1;
+}
+
 export function activeTitle(snapshot: AppSnapshot) {
   if (isWaitingForDevice(snapshot)) return "녹음기 연결을 기다리는 중";
   if (snapshot.phase === "scanning") return "백업할 파일을 찾는 중";
   if (snapshot.phase === "checking_capacity") return "저장 공간을 확인하는 중";
   if (isFinishing(snapshot)) return "백업을 마무리하는 중";
+  // Stages that take turns share a title, so it stays still instead of going back and forth.
   switch (snapshot.current_stage) {
-    // These two take turns for every file, so they share a title that stays still.
     case "copy":
     case "source_verification":
-      return "녹음을 복사하고 확인하는 중";
+      return takesTurns(snapshot) ? turnsTitle : "녹음을 복사하고 확인하는 중";
     case "conversion":
     case "artifact_verification":
-      return "M4A로 변환하고 확인하는 중";
+      return takesTurns(snapshot) ? turnsTitle : "M4A로 변환하고 확인하는 중";
     case "source_revalidation":
       return "원본을 다시 확인하는 중";
     case "trash":

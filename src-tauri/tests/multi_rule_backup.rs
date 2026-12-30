@@ -1139,9 +1139,11 @@ fn observed_run(
     assert!(running.iter().all(|snapshot| {
         snapshot.message_code == "backup_in_progress"
             && snapshot.overall_progress.percent < 100
-            && snapshot
-                .current_item_ordinal
-                .is_some_and(|ordinal| ordinal <= snapshot.overall_progress.total_files)
+            && (snapshot.current_stage.is_none()
+                || snapshot
+                    .current_item_ordinal
+                    .is_some_and(|ordinal| ordinal <= snapshot.overall_progress.total_files))
+            && (snapshot.current_stage.is_some() || snapshot.phase == BackupPhase::Scanning)
     }));
     let last = snapshots.last().unwrap();
     assert_eq!(last.current_stage, None);
@@ -1257,8 +1259,37 @@ fn a_failed_recorder_leaves_no_progress_behind_and_does_not_hold_back_the_run() 
         .iter()
         .find(|source| source.source_id == failed_id.as_str())
         .unwrap();
-    assert_eq!(failed.phase, BackupPhase::Idle);
+    assert_eq!(failed.phase, BackupPhase::PartialFailure);
     assert_eq!(failed.progress.percent, 0);
+}
+
+#[test]
+fn an_empty_recorder_does_not_make_the_run_look_finished() {
+    let fixture = Fixture::new();
+    let mut recorders = [
+        fixture.add_source(
+            "ZOOM",
+            "Zoom H1n",
+            "zoom-",
+            "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        ),
+        fixture.add_source(
+            "SONY",
+            "Sony PCM",
+            "sony-",
+            "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+        ),
+    ];
+    // Recorders are worked through in the order of their random ids.
+    recorders.sort_by(|left, right| left.1.authority.source.id.cmp(&right.1.authority.source.id));
+    let [(first_root, first), (_second_root, second)] = recorders;
+    fs::remove_file(first_root.path().join("RECORD/FOLDER01/REC0001.WAV")).unwrap();
+
+    let (outcomes, snapshots) = observed_run(&fixture, &[first, second], &NoSourceCopyFaults);
+
+    assert!(outcomes.iter().all(|outcome| outcome.error.is_none()));
+    assert_eq!(snapshots[0].phase, BackupPhase::Scanning);
+    assert_eq!(snapshots[0].current_stage, None);
 }
 
 fn write_pcm_wav(path: &Path, sample: i16) {

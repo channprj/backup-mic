@@ -197,6 +197,7 @@ pub struct AppSnapshotDto {
     pub setting_applies_next_run: bool,
     pub current_item_ordinal: Option<u64>,
     pub last_success_at: Option<String>,
+    /// What the current run does. A setting changed during it is in `settings` until the next run.
     pub artifact_format: ArtifactFormatDto,
     pub retirement_mode: RetirementModeDto,
     pub current_log_available: bool,

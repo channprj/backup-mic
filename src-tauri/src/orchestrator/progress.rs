@@ -10,6 +10,7 @@ use crate::dto::{AppSnapshotDto, ProgressDto};
 
 use super::pipeline::SourceRunOutcome;
 use super::planning::PreparedSource;
+use super::run::is_device_removed;
 
 /// Often enough to look alive, rare enough that drawing it costs nothing next to the backup.
 const PUBLISH_INTERVAL: Duration = Duration::from_millis(250);
@@ -26,6 +27,7 @@ pub(super) struct RunProgress<'a> {
     settled_files: u64,
     source_id: Option<SourceId>,
     source: Progress,
+    phase: BackupPhase,
     stage: Option<CurrentStage>,
     item_ordinal: Option<u64>,
     published_at: Option<Instant>,
@@ -58,6 +60,7 @@ impl<'a> RunProgress<'a> {
             settled_files: 0,
             source_id: None,
             source: Progress::default(),
+            phase: BackupPhase::Scanning,
             stage: None,
             item_ordinal: None,
             published_at: None,
@@ -81,6 +84,7 @@ impl<'a> RunProgress<'a> {
 
     pub(super) fn observe(&mut self, source: &Progress, stage: CurrentStage) {
         self.source = source.clone();
+        self.phase = phase_of(stage);
         let stage_changed = self.stage.replace(stage) != Some(stage);
         if stage_changed
             || self
@@ -88,21 +92,20 @@ impl<'a> RunProgress<'a> {
                 .is_none_or(|published| published.elapsed() >= PUBLISH_INTERVAL)
         {
             let progress = unfinished(&self.source);
-            self.publish(Some((phase_of(stage), progress)));
+            self.publish(Some((self.phase, progress)));
         }
     }
 
     /// Settles a recorder. Work a failure skipped counts as done for the run, so the percentage
-    /// never waits for it or steps back; the recorder's own verdict arrives with its error when
-    /// the run ends.
+    /// never waits for it or steps back; the recorder's own error arrives when the run ends.
     pub(super) fn finish_source(&mut self, outcome: &SourceRunOutcome) {
         let source = std::mem::take(&mut self.source);
-        let (phase, progress) = if outcome.error.is_none() {
+        let progress = if outcome.error.is_none() {
             let mut progress = ProgressDto::from(&source);
             progress.percent = 100;
-            (outcome.phase, progress)
+            progress
         } else {
-            (BackupPhase::Idle, ProgressDto::from(&Progress::default()))
+            ProgressDto::from(&Progress::default())
         };
         self.settled.completed_work_units = self
             .settled
@@ -117,11 +120,12 @@ impl<'a> RunProgress<'a> {
             .verified_files
             .saturating_add(source.verified_files);
         self.settled_files = self.settled_files.saturating_add(source.total_files);
-        self.publish(Some((phase, progress)));
+        self.publish(Some((settled_phase(outcome), progress)));
     }
 
     /// Leaves no file in progress. `next` is the stage that follows the pipeline, if any.
     pub(super) fn finish(&mut self, next: Option<CurrentStage>) {
+        self.phase = BackupPhase::Verifying;
         self.stage = next;
         self.item_ordinal = None;
         self.publish(None);
@@ -141,10 +145,13 @@ impl<'a> RunProgress<'a> {
 
         let mut runtime = self.state.runtime.lock();
         let snapshot = &mut runtime.snapshot;
-        snapshot.phase = self.stage.map_or(BackupPhase::Verifying, phase_of);
+        snapshot.phase = self.phase;
         snapshot.message_code = "backup_in_progress".to_owned();
         snapshot.overall_progress = unfinished(&overall);
         snapshot.current_stage = self.stage;
+        // An error raised elsewhere while the run carries on is not a failure of this stage.
+        snapshot.failure_stage = None;
+        snapshot.error = None;
         snapshot.current_item_ordinal = self.item_ordinal;
         if let Some((source_id, (phase, progress))) = self.source_id.as_ref().zip(source) {
             update_source(snapshot, source_id, |source| {
@@ -156,6 +163,26 @@ impl<'a> RunProgress<'a> {
         (self.observer)(snapshot);
         drop(runtime);
         self.published_at = Some(Instant::now());
+    }
+}
+
+/// Marks the recorders that failed before the first file, so they do not look like they are still
+/// being searched while the others are backed up. The next published snapshot carries it.
+pub(super) fn settle_unstarted(state: &AppState, outcomes: &[SourceRunOutcome]) {
+    let mut runtime = state.runtime.lock();
+    for outcome in outcomes {
+        update_source(&mut runtime.snapshot, &outcome.source_id, |source| {
+            source.phase = settled_phase(outcome);
+        });
+    }
+}
+
+/// An unplugged recorder did not fail; the row already says that it is not connected.
+fn settled_phase(outcome: &SourceRunOutcome) -> BackupPhase {
+    if outcome.error.as_ref().is_some_and(is_device_removed) {
+        BackupPhase::Idle
+    } else {
+        outcome.phase
     }
 }
 
@@ -171,5 +198,35 @@ fn phase_of(stage: CurrentStage) -> BackupPhase {
         BackupPhase::Copying
     } else {
         BackupPhase::Verifying
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use backup_core::error::CoreError;
+    use backup_core::ledger::Ledger;
+    use tempfile::tempdir;
+
+    use super::*;
+
+    #[test]
+    fn an_error_raised_elsewhere_does_not_mark_the_running_stage_as_failed() {
+        let directory = tempdir().unwrap();
+        let ledger = Ledger::open(directory.path().join("ledger.sqlite3")).unwrap();
+        let state = AppState::new(ledger, directory.path().to_path_buf(), true, false).unwrap();
+        {
+            let mut runtime = state.runtime.lock();
+            runtime.snapshot.failure_stage = Some(CurrentStage::Copy);
+            runtime.snapshot.error = Some(CoreError::DeviceRemoved.public(None));
+        }
+        let mut observer = |_: &AppSnapshotDto| {};
+
+        RunProgress::new(&state, &mut observer, &[])
+            .observe(&Progress::default(), CurrentStage::Copy);
+
+        let snapshot = state.snapshot();
+        assert_eq!(snapshot.current_stage, Some(CurrentStage::Copy));
+        assert_eq!(snapshot.failure_stage, None);
+        assert_eq!(snapshot.error, None);
     }
 }

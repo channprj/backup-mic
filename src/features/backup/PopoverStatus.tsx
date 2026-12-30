@@ -39,6 +39,7 @@ import {
   isFinishing,
   isWaitingForDevice,
   retirementOutcomeLabel,
+  takesTurns,
 } from "./format";
 
 /** Phases that come before anything is copied, when there is nothing to count yet. */
@@ -101,15 +102,15 @@ export function ActiveStatus({ snapshot }: { snapshot: AppSnapshot }) {
 
 type Stage = NonNullable<AppSnapshot["current_stage"]>;
 
+type Step = [label: string, stages: ReadonlyArray<Stage>];
+
 /** Every file is checked right after it is copied or converted, so those stages take turns for
  * each file. As steps of their own they would keep completing and starting over. */
-const copySteps: ReadonlyArray<[string, ReadonlyArray<Stage>]> = [
-  ["전체 WAV 복사와 검증", ["copy", "source_verification"]],
-];
-const conversionSteps: typeof copySteps = [
-  ["128kbps M4A 변환과 검증", ["conversion", "artifact_verification"]],
-];
-const retirementSteps: typeof copySteps = [
+const copyStep: Step = ["전체 WAV 복사와 검증", ["copy", "source_verification"]];
+const conversionStep: Step = ["128kbps M4A 변환과 검증", ["conversion", "artifact_verification"]];
+/** Several recorders take turns in the same way, each copied and converted before the next. */
+const turnsStep: Step = ["WAV 복사, M4A 변환과 검증", [...copyStep[1], ...conversionStep[1]]];
+const retirementSteps: ReadonlyArray<Step> = [
   ["원본 재검증", ["source_revalidation"]],
   ["휴지통 이동", ["trash"]],
 ];
@@ -117,25 +118,32 @@ const retirementSteps: typeof copySteps = [
 /** The steps this run will take; steps the settings leave out are not listed. */
 export function StageSequence({ snapshot }: { snapshot: AppSnapshot }) {
   const visibleStage = snapshot.current_stage ?? snapshot.failure_stage;
-  const visibleIn = (steps: typeof copySteps) =>
-    steps.some(([, stages]) => stages.some((stage) => stage === visibleStage));
+  const isVisible = ([, stages]: Step) => stages.some((stage) => stage === visibleStage);
   const converts = snapshot.artifact_format === "m4a";
+  const fileSteps = !converts
+    ? [copyStep]
+    : takesTurns(snapshot)
+      ? [turnsStep]
+      : [copyStep, conversionStep];
+  const retires = converts && snapshot.retirement_mode === "automatic";
   const steps = [
-    ...copySteps,
-    ...(converts || visibleIn(conversionSteps) ? conversionSteps : []),
-    ...((converts && snapshot.retirement_mode === "automatic") || visibleIn(retirementSteps)
-      ? retirementSteps
-      : []),
+    ...fileSteps,
+    ...(retires || retirementSteps.some(isVisible) ? retirementSteps : []),
   ];
-  const activeIndex = isFinishing(snapshot)
-    ? steps.length
-    : steps.findIndex((step) => visibleIn([step]));
+  const finishing = isFinishing(snapshot);
+  const activeIndex = finishing ? fileSteps.length : steps.findIndex(isVisible);
+  // A tick says that it was done for every file of every recorder.
+  const { verified_files, total_files } = snapshot.overall_progress;
+  const nothingMissed =
+    total_files > 0 &&
+    verified_files === total_files &&
+    snapshot.sources.every((source) => source.phase !== "partial_failure");
   return (
     <ol className="flex flex-col gap-1.5" aria-label="백업 단계">
       {steps.map(([label, stages], index) => {
         const failed = stages.some((stage) => stage === snapshot.failure_stage);
-        const current = activeIndex === index;
-        const complete = activeIndex > index;
+        const current = !finishing && activeIndex === index;
+        const complete = nothingMissed && activeIndex > index;
         return (
           <li
             key={label}
@@ -280,7 +288,6 @@ export function RecorderList({
 }) {
   if (snapshot.sources.length === 0) return null;
   const verified = ["completed_deletion_pending", "nothing_new"].includes(snapshot.phase);
-  const mounted = snapshot.sources.filter((source) => source.mounted).length;
   return (
     <section aria-label="녹음기 상태">
       <Card className="gap-0 py-0">
@@ -290,7 +297,7 @@ export function RecorderList({
               key={source.source_id}
               source={source}
               active={active}
-              showProgress={active && mounted > 1}
+              showProgress={active && takesTurns(snapshot)}
               pending={pending}
               onPrepareTrash={
                 verified && !snapshot.error && source.deletion_ready ? onPrepareTrash : undefined
@@ -321,11 +328,13 @@ function RecorderRow({
   const { progress, volume_name: name } = source;
   const retirement = retirementOutcomeLabel(source.retirement_outcome);
   const finding = active && findingPhases.includes(source.phase);
-  const running = showProgress && source.mounted && !finding && progress.percent < 100;
+  const failed = source.phase === "error" || source.phase === "partial_failure";
+  const running =
+    showProgress && source.mounted && !finding && !failed && progress.percent < 100;
   const state = !source.mounted
     ? "연결 안 됨"
     : (retirement ??
-      (source.phase === "error" || source.phase === "partial_failure"
+      (failed
         ? "확인 필요"
         : finding
           ? "확인 중"

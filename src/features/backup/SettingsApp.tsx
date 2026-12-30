@@ -301,7 +301,7 @@ function BackupSettings({ snapshot, actions }: { snapshot: AppSnapshot; actions:
         open={editing}
         rule={session.rule}
         initialDraft={session.draft}
-        artifactFormat={viewSnapshot.artifact_format}
+        artifactFormat={viewSnapshot.settings.m4a_conversion ? "m4a" : "wav"}
         connectedVolumeNames={[
           ...new Set(
             viewSnapshot.sources

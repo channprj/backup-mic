@@ -22,7 +22,7 @@ use crate::rule_runtime::MatchedSource;
 
 use super::copying::{failed_without_run, process_prepared_source};
 use super::planning::prepare_matched_source;
-use super::progress::RunProgress;
+use super::progress::{RunProgress, settle_unstarted};
 use super::run_log::source_not_started;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -282,6 +282,7 @@ pub fn run_matched_sources_observed(
         )?;
     }
 
+    settle_unstarted(state, &outcomes);
     let mut progress = RunProgress::new(state, observer, &prepared);
     for source in prepared {
         progress.begin_source(&source);

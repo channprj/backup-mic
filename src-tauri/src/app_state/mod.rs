@@ -40,6 +40,7 @@ use crate::platform::device_registry::MountedVolume;
 use crate::rule_runtime::MatchedSource;
 
 pub use operations::OperationGuard;
+pub(crate) use preferences::show_run_options;
 pub(crate) use presentation::{clear_run_progress, update_source};
 pub(crate) use reporting::{loggable_label, sanitize_item_name};
 
@@ -711,11 +712,16 @@ mod tests {
 
         let snapshot = state.apply_persisted_preferences(BackupPreferences {
             automatic_backup: false,
+            m4a_conversion: false,
+            automatic_trash: true,
             ..BackupPreferences::default()
         });
 
         assert!(snapshot.setting_applies_next_run);
         assert!(!snapshot.settings.automatic_backup);
+        // What the run in progress does is not rewritten under it.
+        assert_eq!(snapshot.artifact_format, ArtifactFormatDto::M4a);
+        assert_eq!(snapshot.retirement_mode, RetirementModeDto::Manual);
     }
 
     #[test]
