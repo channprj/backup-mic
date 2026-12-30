@@ -2,7 +2,11 @@
 //! keeps a display link running at the screen's refresh rate and its web process resident, so
 //! each window is built from its config when first shown and destroyed once it has stayed hidden.
 
-use std::{collections::HashMap, sync::Mutex, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 
 use tauri::{
     AppHandle, Manager, WebviewWindow, WebviewWindowBuilder, WindowEvent, webview::PageLoadEvent,
@@ -20,6 +24,10 @@ pub const SETTINGS: &str = "settings";
 /// keep windows longer if they are ever rebuilt hundreds of times between two launches.
 const HIDDEN_LIFETIME: Duration = Duration::from_secs(60);
 
+/// Pressing the menu bar icon takes the focus from an open popover, which hides it just before
+/// the press itself is reported.
+const PRESS_DELAY: Duration = Duration::from_millis(250);
+
 #[derive(Default)]
 pub struct Windows(Mutex<HashMap<String, Slot>>);
 
@@ -29,6 +37,7 @@ struct Slot {
     wanted: bool,
     /// Counts shows and hides, so an expiry from an earlier hide cannot destroy the window.
     turn: u64,
+    hidden_at: Option<Instant>,
 }
 
 impl Slot {
@@ -36,6 +45,7 @@ impl Slot {
     /// twice does not wait for the load, so a page that failed to load cannot keep the window away.
     fn show(&mut self) -> bool {
         let asked_before = std::mem::replace(&mut self.wanted, true);
+        self.hidden_at = None;
         self.turn += 1;
         self.loaded || asked_before
     }
@@ -49,8 +59,15 @@ impl Slot {
     /// Returns the turn the expiry of this hide has to match.
     fn hide(&mut self) -> u64 {
         self.wanted = false;
+        self.hidden_at = Some(Instant::now());
         self.turn += 1;
         self.turn
+    }
+
+    /// Returns whether a press that is reported now is what hid the window.
+    fn hidden_by_press(&self) -> bool {
+        self.hidden_at
+            .is_some_and(|hidden| hidden.elapsed() < PRESS_DELAY)
     }
 
     fn expired(&self, turn: u64) -> bool {
@@ -85,6 +102,11 @@ pub fn show(app: &AppHandle, label: &'static str) -> tauri::Result<()> {
 pub fn is_visible(app: &AppHandle, label: &str) -> bool {
     app.get_webview_window(label)
         .is_some_and(|window| window.is_visible().unwrap_or(false))
+}
+
+/// Whether a press of the menu bar icon, reported just now, should close the window.
+pub fn open_when_pressed(app: &AppHandle, label: &str) -> bool {
+    is_visible(app, label) || with_slot(app, label, |slot| slot.hidden_by_press())
 }
 
 fn build(app: &AppHandle, label: &'static str) -> tauri::Result<()> {
@@ -170,7 +192,7 @@ pub fn handle_event(window: &tauri::Window, event: &WindowEvent) {
 
 #[cfg(test)]
 mod tests {
-    use super::Slot;
+    use super::{PRESS_DELAY, Slot};
 
     #[test]
     fn a_window_hidden_while_loading_does_not_appear_when_it_loads() {
@@ -205,5 +227,22 @@ mod tests {
         let second = slot.hide();
         assert!(!slot.expired(first), "the minute restarts at each hide");
         assert!(slot.expired(second));
+    }
+
+    #[test]
+    fn only_a_press_right_after_the_hide_counts_as_closing_the_window() {
+        let mut slot = Slot::default();
+        slot.show();
+        assert!(!slot.hidden_by_press());
+
+        slot.hide();
+        assert!(slot.hidden_by_press());
+        std::thread::sleep(PRESS_DELAY);
+        assert!(!slot.hidden_by_press(), "a later press opens it again");
+
+        slot.show();
+        slot.hide();
+        slot.show();
+        assert!(!slot.hidden_by_press());
     }
 }

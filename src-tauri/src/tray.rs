@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use tauri::{
     App,
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
@@ -13,34 +15,40 @@ fn status_icon() -> tauri::image::Image<'static> {
 }
 
 pub fn setup(app: &App) -> tauri::Result<()> {
+    let closes = AtomicBool::new(false);
     TrayIconBuilder::with_id("status")
         .tooltip(PRODUCT_NAME)
         .show_menu_on_left_click(false)
         .icon(status_icon())
         .icon_as_template(true)
-        .on_tray_icon_event(|tray, event| {
-            tauri_plugin_positioner::on_tray_event(tray.app_handle(), &event);
-            if matches!(
-                event,
-                TrayIconEvent::Click {
-                    button: MouseButton::Left,
-                    button_state: MouseButtonState::Up,
-                    ..
+        .on_tray_icon_event(move |tray, event| {
+            let app = tray.app_handle();
+            tauri_plugin_positioner::on_tray_event(app, &event);
+            let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state,
+                ..
+            } = event
+            else {
+                return;
+            };
+            // The press hides an open popover, so by the release it always looks closed.
+            let _ = match button_state {
+                MouseButtonState::Down => {
+                    closes.store(
+                        window::open_when_pressed(app, window::POPOVER),
+                        Ordering::Relaxed,
+                    );
+                    Ok(())
                 }
-            ) {
-                toggle_popover(tray.app_handle());
-            }
+                MouseButtonState::Up if closes.load(Ordering::Relaxed) => {
+                    window::hide(app, window::POPOVER)
+                }
+                MouseButtonState::Up => window::show(app, window::POPOVER),
+            };
         })
         .build(app)?;
     Ok(())
-}
-
-fn toggle_popover(app: &tauri::AppHandle) {
-    let _ = if window::is_visible(app, window::POPOVER) {
-        window::hide(app, window::POPOVER)
-    } else {
-        window::show(app, window::POPOVER)
-    };
 }
 
 #[cfg(test)]
