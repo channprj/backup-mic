@@ -1,12 +1,12 @@
 //! Whether the backup folder can be used, and following it when it moves.
 
 use std::os::unix::ffi::OsStrExt as _;
-use std::os::unix::fs::MetadataExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 use std::{ffi::CString, fs, io};
 
 use backup_core::backup::available_space;
+use backup_core::destination::{disk_is_away, disk_name_in_path};
 use backup_core::error::CoreError;
 use backup_core::events::ActivitySeverity;
 use backup_core::initial_setup::DESTINATION_IDENTITY_SETTING;
@@ -179,7 +179,7 @@ impl AppState {
             status: status_of(&result),
             volume_name: identity
                 .and_then(|identity| identity.volume_name)
-                .or_else(|| volume_name_in_path(&destination))
+                .or_else(|| disk_name_in_path(&destination))
                 .map(|name| safe_label(&name)),
             free_bytes: result
                 .is_ok()
@@ -323,7 +323,8 @@ pub(super) fn check_folder(
         Err(error) if refused(&error) => return Err(CoreError::DestinationPermissionDenied),
         Ok(_) | Err(_) => {}
     }
-    Err(if volume_is_away(folder, uuid) {
+    let is_away = uuid.map_or_else(|| disk_is_away(folder), |uuid| !volume_is_mounted(uuid));
+    Err(if is_away {
         CoreError::DestinationVolumeMissing
     } else {
         CoreError::DestinationFolderMissing
@@ -342,23 +343,6 @@ fn check_write_access(folder: &Path) -> io::Result<()> {
         return Ok(());
     }
     Err(error)
-}
-
-fn volume_is_away(folder: &Path, uuid: Option<&str>) -> bool {
-    if let Some(uuid) = uuid {
-        return !volume_is_mounted(uuid);
-    }
-    let Some(name) = volume_name_in_path(folder) else {
-        return false;
-    };
-    let device = |path: &Path| fs::metadata(path).ok().map(|metadata| metadata.dev());
-    let volumes = Path::new("/Volumes");
-    device(&volumes.join(name)).is_none_or(|mounted| Some(mounted) == device(volumes))
-}
-
-fn volume_name_in_path(folder: &Path) -> Option<String> {
-    let name = folder.strip_prefix("/Volumes").ok()?.components().next()?;
-    Some(name.as_os_str().to_string_lossy().into_owned())
 }
 
 fn is_in_trash(folder: &Path) -> bool {

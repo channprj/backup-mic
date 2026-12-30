@@ -2,6 +2,7 @@
 
 use std::{
     fs,
+    os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -232,6 +233,11 @@ impl Fixture {
         assert_eq!(self.state.destination(), self.folder(name));
     }
 
+    /// Refusing to be read is how a folder is away without a disk to unplug. `0o700` ends it.
+    fn set_mode(&self, name: &str, mode: u32) {
+        fs::set_permissions(self.folder(name), fs::Permissions::from_mode(mode)).unwrap();
+    }
+
     fn recordings(&self) -> Vec<VerifiedRecording> {
         Ledger::open(self.root.path().join("ledger.sqlite3"))
             .unwrap()
@@ -403,7 +409,7 @@ fn an_earlier_folder_that_is_away_still_counts_but_keeps_the_original() {
     fixture.back_up();
     fixture.switch_to("second");
     fixture.back_up();
-    fs::rename(fixture.folder("first"), fixture.folder("away")).unwrap();
+    fixture.set_mode("first", 0o000);
 
     // The evidence of the last run names a folder that cannot be read now.
     assert!(fixture.trash_originals().is_err());
@@ -411,11 +417,10 @@ fn an_earlier_folder_that_is_away_still_counts_but_keeps_the_original() {
     let outcome = fixture.back_up();
     assert!(!outcome.deletion_ready);
     assert!(fixture.files_in("second").is_empty());
-    assert!(!fixture.folder("first").exists());
     assert!(fixture.trash_originals().is_err());
     assert!(fixture.original_is_there());
 
-    fs::rename(fixture.folder("away"), fixture.folder("first")).unwrap();
+    fixture.set_mode("first", 0o700);
     assert!(fixture.back_up().deletion_ready);
     assert_eq!(fixture.trash_originals().unwrap(), DeletionOutcome::Deleted);
 }
@@ -439,6 +444,30 @@ fn a_backup_deleted_from_an_earlier_folder_is_made_again_in_the_current_one() {
     assert_eq!(recordings.len(), 1);
     assert_eq!(recordings[0].archive_root, None);
     assert_eq!(fixture.trash_originals().unwrap(), DeletionOutcome::Deleted);
+}
+
+#[test]
+fn a_deleted_backup_folder_is_made_up_for_in_the_folder_that_took_its_place() {
+    for deleted_before_the_change in [true, false] {
+        let fixture = Fixture::new();
+        fixture.back_up();
+        let files = fixture.files_in("first");
+        if deleted_before_the_change {
+            fs::remove_dir_all(fixture.folder("first")).unwrap();
+        }
+        fixture.switch_to("second");
+        if !deleted_before_the_change {
+            fs::remove_dir_all(fixture.folder("first")).unwrap();
+        }
+
+        let outcome = fixture.back_up();
+
+        assert_eq!(fixture.files_in("second"), files);
+        assert!(!fixture.folder("first").exists());
+        assert!(outcome.deletion_ready);
+        assert_eq!(fixture.recordings()[0].archive_root, None);
+        assert_eq!(fixture.trash_originals().unwrap(), DeletionOutcome::Deleted);
+    }
 }
 
 #[test]
@@ -554,11 +583,11 @@ fn a_session_split_over_two_folders_survives_switching_back_and_forth() {
     assert_eq!(fixture.files_in("second"), second);
 
     // One half of the session cannot be verified, so none of it goes to the Trash.
-    fs::rename(fixture.folder("second"), fixture.folder("away")).unwrap();
+    fixture.set_mode("second", 0o000);
     assert!(fixture.trash_originals().is_err());
     assert!(!fixture.back_up().deletion_ready);
     assert!(fixture.original_is_there());
-    fs::rename(fixture.folder("away"), fixture.folder("second")).unwrap();
+    fixture.set_mode("second", 0o700);
     assert!(fixture.back_up().deletion_ready);
     assert_eq!(fixture.trash_originals().unwrap(), DeletionOutcome::Deleted);
 }

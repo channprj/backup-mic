@@ -1,6 +1,7 @@
 use std::{
     fmt::Write as _,
-    fs,
+    fs, io,
+    os::unix::fs::MetadataExt as _,
     path::{Path, PathBuf},
 };
 
@@ -60,7 +61,7 @@ pub type PathTaken<'a> = &'a dyn Fn(&Path) -> Result<bool, CoreError>;
 pub enum ArchivedCopy {
     /// In this backup folder. Its content is not checked.
     Present(PathBuf),
-    /// Not in its folder, which can be read.
+    /// Not in its folder, which can be read or is itself gone from a disk that is there.
     Missing,
     /// In an earlier backup folder that cannot be read now, such as one on an unplugged disk.
     Away,
@@ -75,8 +76,15 @@ pub fn find_archived_copy(
 ) -> Result<ArchivedCopy, CoreError> {
     let root = archive_root.unwrap_or(destination_root);
     // A refused folder still answers for the metadata of its files, but not for its contents.
-    if fs::read_dir(root).is_err() {
+    if let Err(error) = fs::read_dir(root) {
+        let is_gone = matches!(
+            error.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+        );
         return match archive_root {
+            // Nothing brings a deleted folder back, so waiting for it would leave the recorder with
+            // the only copy.
+            Some(_) if is_gone && !disk_is_away(root) => Ok(ArchivedCopy::Missing),
             Some(_) => Ok(ArchivedCopy::Away),
             None => Err(CoreError::DestinationUnavailable),
         };
@@ -87,6 +95,22 @@ pub fn find_archived_copy(
         Err(_) if archive_root.is_some() => Ok(ArchivedCopy::Away),
         Err(_) => Err(CoreError::DestinationUnavailable),
     }
+}
+
+/// Whether the folder is on another disk than the startup disk and that disk is not mounted, as far
+/// as the path tells.
+pub fn disk_is_away(folder: &Path) -> bool {
+    let Some(name) = disk_name_in_path(folder) else {
+        return false;
+    };
+    let device = |path: &Path| fs::metadata(path).ok().map(|metadata| metadata.dev());
+    let volumes = Path::new("/Volumes");
+    device(&volumes.join(name)).is_none_or(|mounted| Some(mounted) == device(volumes))
+}
+
+pub fn disk_name_in_path(folder: &Path) -> Option<String> {
+    let name = folder.strip_prefix("/Volumes").ok()?.components().next()?;
+    Some(name.as_os_str().to_string_lossy().into_owned())
 }
 
 pub fn plan_rule_file(
