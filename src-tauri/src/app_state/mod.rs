@@ -251,7 +251,7 @@ mod tests {
     use tempfile::tempdir;
     use time::macros::datetime;
 
-    use crate::dto::SetupStateDto;
+    use crate::dto::{FolderChangeDto, SetupStateDto};
 
     use super::devices::{canonical_destination_is_separate, mounted_source_phase};
     use super::operations::{
@@ -571,6 +571,32 @@ mod tests {
         assert!(!state.work_is_active());
         assert!(!state.close_for_quit());
         drop(picker);
+    }
+
+    #[tokio::test]
+    async fn the_popover_stays_open_while_a_folder_is_picked_and_asked_about() {
+        let state_directory = tempdir().unwrap();
+        let destination = tempdir().unwrap();
+        let ledger = Ledger::open(state_directory.path().join("ledger.sqlite3")).unwrap();
+        let state = AppState::new(ledger, destination.path().to_path_buf(), true, false).unwrap();
+        assert_eq!(state.snapshot().setup_state, SetupStateDto::Ready);
+        let backup = state.begin_operation().unwrap();
+        assert!(!state.should_keep_window_open());
+        drop(backup);
+
+        let picker = state.reserve_operation().unwrap().acquire().await;
+        assert!(state.should_keep_window_open());
+        state.runtime.lock().snapshot.folder_change = Some(FolderChangeDto {
+            destination_display: "~/Recordings".to_owned(),
+            recording_count: 2,
+            recording_bytes: 2,
+            missing_count: 1,
+        });
+        drop(picker);
+        assert!(state.should_keep_window_open());
+
+        state.cancel_folder_change();
+        assert!(!state.should_keep_window_open());
     }
 
     #[tokio::test]

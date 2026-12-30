@@ -1,5 +1,7 @@
 //! Shaping the snapshot React renders, including the redacted error it may show.
 
+use std::sync::atomic::Ordering;
+
 use backup_core::error::{CoreError, PublicError};
 use backup_core::initial_setup::InitialSetupMarker;
 use backup_core::source::SourceId;
@@ -107,8 +109,12 @@ impl AppState {
     }
 
     pub fn should_keep_window_open(&self) -> bool {
+        // Only the folder picker reserves the operation slot.
+        let picks_folder = self.operation_reserved.load(Ordering::SeqCst);
         let runtime = self.runtime.lock();
-        runtime.snapshot.setup_state != SetupStateDto::Ready
+        picks_folder
+            || runtime.snapshot.folder_change.is_some()
+            || runtime.snapshot.setup_state != SetupStateDto::Ready
             || runtime.snapshot.sources.iter().any(|snapshot| {
                 matches!(
                     snapshot.retirement_outcome,
