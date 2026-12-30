@@ -43,7 +43,8 @@ impl DeviceOrchestrator {
                 let mut backup_pending = false;
                 let mut pending_trigger = None;
                 while !thread_stop.load(Ordering::SeqCst) {
-                    match receiver.recv_timeout(std::time::Duration::from_millis(250)) {
+                    // Device events arrive at once; the timeout only paces the rescans.
+                    match receiver.recv_timeout(std::time::Duration::from_secs(1)) {
                         Ok(event) => {
                             for lifecycle in registry.apply(event) {
                                 if state.handle_lifecycle(&app, lifecycle).is_some() {
@@ -54,6 +55,9 @@ impl DeviceOrchestrator {
                         }
                         Err(RecvTimeoutError::Timeout) => {}
                         Err(RecvTimeoutError::Disconnected) => {
+                            if thread_stop.load(Ordering::SeqCst) {
+                                break;
+                            }
                             let error = adapter_public_error("device_monitor_disconnected", true);
                             state.report_public_failure(
                                 "device_lifecycle",
@@ -186,8 +190,10 @@ impl DeviceOrchestrator {
 
 impl Drop for DeviceOrchestrator {
     fn drop(&mut self) {
-        self.monitor.take();
+        // Stop is set first: dropping the monitor disconnects the channel, which wakes the
+        // thread, and it must not take that for a failure.
         self.stop.store(true, Ordering::SeqCst);
+        self.monitor.take();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }

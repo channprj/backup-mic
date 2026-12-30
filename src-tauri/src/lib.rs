@@ -44,6 +44,7 @@ pub fn run() {
             None,
         ))
         .manage(AppLifecycle::default())
+        .manage(window::Windows::default())
         .menu(quit::app_menu)
         .on_menu_event(|app, event| {
             if event.id() == quit::QUIT_MENU_ID {
@@ -178,7 +179,7 @@ pub fn run() {
                 report_setup_adapter_failure(&setup_reporter, "tray_setup");
             })?;
             if show_initial_setup {
-                tray::show_popover(app.handle());
+                let _ = window::show(app.handle(), window::POPOVER);
             }
             if initial_setup == dto::SetupStateDto::NeedsDestination {
                 let app_handle = app.handle().clone();
@@ -197,8 +198,9 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("failed to build Backup Mic");
     app.run(|app, event| match event {
-        tauri::RunEvent::ExitRequested { api, .. }
-            if !app.state::<AppLifecycle>().is_quitting() =>
+        // No code means the last window was destroyed, which never ends a menu bar app.
+        tauri::RunEvent::ExitRequested { code, api, .. }
+            if code.is_none() || !app.state::<AppLifecycle>().is_quitting() =>
         {
             api.prevent_exit();
         }

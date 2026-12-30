@@ -2,9 +2,8 @@ use tauri::{
     App, Manager,
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
 };
-use tauri_plugin_positioner::{Position, WindowExt};
 
-use crate::PRODUCT_NAME;
+use crate::{PRODUCT_NAME, window};
 
 const STATUS_ICON: tauri::image::Image<'static> =
     tauri::include_image!("./icons/tray-template.png");
@@ -37,23 +36,14 @@ pub fn setup(app: &App) -> tauri::Result<()> {
 }
 
 fn toggle_popover(app: &tauri::AppHandle) {
-    let Some(window) = app.get_webview_window("main") else {
-        return;
+    let visible = app
+        .get_webview_window(window::POPOVER)
+        .is_some_and(|popover| popover.is_visible().unwrap_or(false));
+    let _ = if visible {
+        window::hide(app, window::POPOVER)
+    } else {
+        window::show(app, window::POPOVER)
     };
-    if window.is_visible().unwrap_or(false) {
-        let _ = window.hide();
-        return;
-    }
-    show_popover(app);
-}
-
-pub(crate) fn show_popover(app: &tauri::AppHandle) {
-    let Some(window) = app.get_webview_window("main") else {
-        return;
-    };
-    let _ = window.move_window_constrained(Position::TrayCenter);
-    let _ = window.show();
-    let _ = window.set_focus();
 }
 
 #[cfg(test)]

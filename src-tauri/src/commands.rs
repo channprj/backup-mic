@@ -8,7 +8,7 @@ use backup_core::{
     rule::BackupRuleDraft,
     source::SourceId,
 };
-use tauri::{AppHandle, Manager as _, State};
+use tauri::{AppHandle, State};
 use tauri_plugin_autostart::ManagerExt as _;
 use tauri_plugin_dialog::DialogExt as _;
 use tauri_plugin_opener::OpenerExt as _;
@@ -19,6 +19,7 @@ use crate::{
     dto::{AppSnapshotDto, RuleTestResultDto, TrashProposalSummaryDto},
     orchestrator,
     platform::macos::priority::{Priority, run_at},
+    window,
 };
 
 pub(crate) use backup_core::initial_setup::DESTINATION_SETTING;
@@ -297,15 +298,9 @@ pub fn open_destination(app: AppHandle, state: State<'_, AppState>) -> Result<()
 #[tauri::command]
 pub fn show_settings(app: AppHandle, state: State<'_, AppState>) -> Result<(), PublicError> {
     let report = Reported::new(state.inner(), "show_settings");
-    let unavailable = || report.adapter("window_adapter", "settings_window_unavailable", true);
-    let settings = app.get_webview_window("settings").ok_or_else(unavailable)?;
-    if let Some(main) = app.get_webview_window("main") {
-        main.hide().map_err(|_| unavailable())?;
-    }
-    settings
-        .show()
-        .and_then(|()| settings.set_focus())
-        .map_err(|_| unavailable())
+    let unavailable = |_| report.adapter("window_adapter", "settings_window_unavailable", true);
+    window::show(&app, window::SETTINGS).map_err(unavailable)?;
+    window::hide(&app, window::POPOVER).map_err(unavailable)
 }
 
 #[tauri::command]

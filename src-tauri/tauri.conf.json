@@ -13,6 +13,7 @@
     "windows": [
       {
         "label": "main",
+        "create": false,
         "title": "Backup Mic",
         "width": 380,
         "height": 640,
@@ -29,6 +30,7 @@
       },
       {
         "label": "settings",
+        "create": false,
         "title": "Backup Mic 설정",
         "url": "index.html?window=settings",
         "width": 540,
