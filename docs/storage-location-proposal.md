@@ -34,7 +34,7 @@
 - 폴더가 없으면 `InvalidRequest`로 막습니다: `backup_configuration_preflight`, `src-tauri/src/app_state/operations.rs`
 - 로그가 없는 상위 폴더를 만듭니다: `directory`, `src-tauri/crates/backup-core/src/audit_log/storage.rs`
 - 자동 시작이 실패하면 대기를 풉니다: `src-tauri/src/orchestrator/monitor.rs`
-- `invalid_request`, `destination_unavailable`, `destination_invalid`에 맞는 문구가 없습니다: `errorCopy`, `src/features/backup/format.ts`
+- 폴더가 없다는 사실이 `invalid_request`라는 두루뭉술한 코드로 전달되어 화면이 이유를 말할 수 없습니다: `errorCopy`, `src/features/backup/format.ts`
 
 ## 1단계: 멈추지 않게 하고, 이유를 말하기
 
