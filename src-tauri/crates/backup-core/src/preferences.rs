@@ -53,7 +53,7 @@ impl PreferenceLimit {
 
     pub const fn default_value(self) -> u32 {
         match self {
-            Self::FreeSpaceReserveGib => 10,
+            Self::FreeSpaceReserveGib => 20,
             Self::RescanIntervalSeconds => 15,
         }
     }
@@ -146,10 +146,10 @@ mod tests {
     use crate::error::CoreError;
 
     #[test]
-    fn defaults_keep_the_previous_compiled_in_policy() {
+    fn a_fresh_install_leaves_20_gibibytes_and_rescans_every_15_seconds() {
         let defaults = BackupPreferences::default();
-        assert_eq!(defaults.free_space_reserve_gib, 10);
-        assert_eq!(defaults.free_space_reserve_bytes(), 10 * 1024 * 1024 * 1024);
+        assert_eq!(defaults.free_space_reserve_gib, 20);
+        assert_eq!(defaults.free_space_reserve_bytes(), 20 * 1024 * 1024 * 1024);
         assert_eq!(defaults.rescan_interval_seconds, 15);
         assert_eq!(defaults.rescan_interval().as_secs(), 15);
     }

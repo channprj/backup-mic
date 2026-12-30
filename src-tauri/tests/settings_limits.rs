@@ -46,8 +46,8 @@ async fn a_saved_free_space_reserve_reaches_the_snapshot_ledger_and_audit_log() 
     let fixture = fixture();
     assert_eq!(
         fixture.state.snapshot().settings.free_space_reserve_gib,
-        10,
-        "the default must match the reserve the app shipped with"
+        20,
+        "a fresh install leaves 20 GiB free"
     );
 
     let snapshot =
@@ -120,7 +120,7 @@ async fn an_out_of_range_limit_is_refused_and_changes_nothing() {
         .await
         .expect_err("an out-of-range reserve must be refused, not clamped");
         assert!(!error.retryable, "the same request will always be refused");
-        assert_eq!(fixture.state.snapshot().settings.free_space_reserve_gib, 10);
+        assert_eq!(fixture.state.snapshot().settings.free_space_reserve_gib, 20);
     }
 
     for refused in [0, interval_low - 1, interval_high + 1] {
@@ -138,7 +138,7 @@ async fn an_out_of_range_limit_is_refused_and_changes_nothing() {
         .unwrap()
         .read_preferences()
         .unwrap();
-    assert_eq!(preferences.free_space_reserve_gib, 10);
+    assert_eq!(preferences.free_space_reserve_gib, 20);
     assert_eq!(preferences.rescan_interval_seconds, 15);
 }
 
