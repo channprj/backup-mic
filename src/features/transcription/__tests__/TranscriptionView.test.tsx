@@ -44,6 +44,22 @@ const fresh: TranscriptionSnapshot = {
   error: null,
 };
 
+/** The server model, with its key and its queue in the given state. */
+function onServer(
+  key: TranscriptionSnapshot["server_model"]["key"],
+  change: Partial<TranscriptionSnapshot> = {},
+): TranscriptionSnapshot {
+  const { id, label } = fresh.server_model;
+  return {
+    ...fresh,
+    selected_model: { source: "server", id, label, file_display: null, ready: key === "saved" },
+    server_model: { ...fresh.server_model, key },
+    ...change,
+  };
+}
+
+const testKey = "a".repeat(24);
+
 function next(
   snapshot: TranscriptionSnapshot,
   change: Partial<TranscriptionSnapshot>,
@@ -76,6 +92,13 @@ function renderView(snapshot: TranscriptionSnapshot = fresh) {
           next(snapshot, { dictionary_enabled: enabled, dictionary: entries }),
         ),
       ),
+    selectServerModel: vi.fn().mockResolvedValue(snapshot),
+    saveServerKey: vi.fn().mockResolvedValue(
+      next(snapshot, { server_model: { ...snapshot.server_model, key: "saved" } }),
+    ),
+    deleteServerKey: vi.fn().mockResolvedValue(
+      next(snapshot, { server_model: { ...snapshot.server_model, key: "missing" } }),
+    ),
     selectWhisperModel: vi.fn().mockResolvedValue(snapshot),
     chooseCustomWhisperModel: vi.fn().mockResolvedValue(snapshot),
     chooseTranscriptionFolder: vi.fn().mockResolvedValue(snapshot),
@@ -93,13 +116,13 @@ function renderView(snapshot: TranscriptionSnapshot = fresh) {
 }
 
 describe("TranscriptionView", () => {
-  it("starts off with whisper medium selected and asks for its download", () => {
+  it("asks for the download of a selected whisper model", () => {
     const { actions } = renderView();
     expect(
       screen.getByRole("switch", { name: "백업 후 자동 전사" }),
     ).not.toBeChecked();
     expect(
-      screen.getByRole("radio", { name: "Medium, 기본값" }),
+      screen.getByRole("radio", { name: "Medium" }),
     ).toBeChecked();
     expect(screen.getByText(/다운로드 필요$/)).toBeInTheDocument();
     expect(
@@ -465,5 +488,154 @@ describe("TranscriptionView", () => {
     expect(actions.openTranscriptionFolder).toHaveBeenCalledWith("output");
     fireEvent.click(screen.getByRole("button", { name: "모델 폴더 변경" }));
     expect(actions.chooseTranscriptionFolder).toHaveBeenCalledWith("models");
+  });
+
+  it("says where recordings go and shows only the options of the chosen model", () => {
+    const whisper = renderView();
+    expect(screen.getByText(/이 Mac의 Whisper로 전사합니다/)).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Whisper 옵션" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "파일 선택…" })).toBeInTheDocument();
+    expect(screen.queryByText("API 키")).not.toBeInTheDocument();
+    whisper.unmount();
+
+    renderView(onServer("saved"));
+    expect(screen.getByText(/transcribe\.chann\.dev로 보내 전사합니다/)).toBeInTheDocument();
+    expect(screen.getByRole("radio", { name: "Cohere Transcribe 2, 기본값" })).toBeChecked();
+    expect(screen.queryByRole("heading", { name: "Whisper 옵션" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "파일 선택…" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Whisper 모델과 폴더 더 보기" }));
+    expect(screen.getByRole("button", { name: "파일 선택…" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "모델 폴더 변경" })).toBeInTheDocument();
+  });
+
+  it("selects the server model", () => {
+    const { actions } = renderView();
+    fireEvent.click(screen.getByRole("radio", { name: "Cohere Transcribe 2, 기본값" }));
+    expect(actions.selectServerModel).toHaveBeenCalledOnce();
+    expect(actions.selectWhisperModel).not.toHaveBeenCalled();
+  });
+
+  it("saves a pasted key, shows that it is checked, and forgets what was typed", async () => {
+    const { actions } = renderView(onServer("missing"));
+    let finish: (value: TranscriptionSnapshot) => void = () => {};
+    actions.saveServerKey.mockReturnValueOnce(
+      new Promise<TranscriptionSnapshot>((resolve) => {
+        finish = resolve;
+      }),
+    );
+    const input = screen.getByLabelText("API 키");
+    expect(input).toHaveAttribute("type", "password");
+    expect(screen.getByRole("button", { name: "저장" })).toBeDisabled();
+
+    fireEvent.change(input, { target: { value: ` ${testKey}\n` } });
+    fireEvent.click(screen.getByRole("button", { name: "저장" }));
+    expect(actions.saveServerKey).toHaveBeenCalledWith(testKey);
+    expect(screen.getByRole("button", { name: "확인 중" })).toBeDisabled();
+
+    finish(next(onServer("saved"), {}));
+    expect(await screen.findByText("이 Mac의 키체인에 저장되어 있습니다.")).toBeInTheDocument();
+    expect(input).not.toBeInTheDocument();
+    fireEvent.click(await screen.findByRole("button", { name: "API 키 교체" }));
+    expect(screen.getByLabelText("새 API 키")).toHaveValue("");
+  });
+
+  it("does not send text that cannot be a key", () => {
+    const { actions } = renderView(onServer("missing"));
+    const input = screen.getByLabelText("API 키");
+    fireEvent.change(input, { target: { value: "too short" } });
+    fireEvent.click(screen.getByRole("button", { name: "저장" }));
+    expect(screen.getByRole("alert")).toHaveTextContent("API 키 형식이 아닙니다");
+    expect(input).toHaveAttribute("aria-invalid", "true");
+    expect(actions.saveServerKey).not.toHaveBeenCalled();
+
+    fireEvent.change(input, { target: { value: testKey } });
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("asks for a new key when the server rejected the saved one and keeps a refused entry", async () => {
+    const { actions } = renderView(onServer("rejected"));
+    expect(screen.getByText(/서버가 키를 거부했습니다/)).toBeInTheDocument();
+    actions.saveServerKey.mockRejectedValueOnce({ message_code: "server_key_rejected" });
+    const input = screen.getByLabelText("API 키");
+    fireEvent.change(input, { target: { value: testKey } });
+    fireEvent.click(screen.getByRole("button", { name: "저장" }));
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("API 키를 저장하지 못했습니다");
+    expect(alert).not.toHaveTextContent(testKey);
+    expect(input).toHaveValue(testKey);
+  });
+
+  it("replaces a saved key, or leaves it alone", async () => {
+    const { actions } = renderView(onServer("saved"));
+    fireEvent.click(screen.getByRole("button", { name: "API 키 교체" }));
+    fireEvent.change(screen.getByLabelText("새 API 키"), { target: { value: testKey } });
+    fireEvent.click(screen.getByRole("button", { name: "취소" }));
+    expect(actions.saveServerKey).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "API 키 교체" }));
+    expect(screen.getByLabelText("새 API 키")).toHaveValue("");
+    fireEvent.change(screen.getByLabelText("새 API 키"), { target: { value: testKey } });
+    fireEvent.click(screen.getByRole("button", { name: "저장" }));
+    expect(actions.saveServerKey).toHaveBeenCalledWith(testKey);
+    expect(await screen.findByRole("button", { name: "API 키 교체" })).toBeInTheDocument();
+  });
+
+  it("deletes a key only after asking", async () => {
+    const { actions } = renderView(onServer("saved"));
+    fireEvent.click(screen.getByRole("button", { name: "API 키 삭제" }));
+    expect(screen.getByRole("alertdialog")).toHaveTextContent("전사가 멈춥니다");
+    expect(actions.deleteServerKey).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "키 삭제" }));
+    expect(actions.deleteServerKey).toHaveBeenCalledOnce();
+    expect(await screen.findByLabelText("API 키")).toHaveValue("");
+  });
+
+  it("says what the queue waits for", () => {
+    const job = { ...fresh.job, queued_count: 3 };
+    const run = () => screen.getByRole("button", { name: "지금 전사" });
+    const noKey = renderView(
+      onServer("missing", { enabled: true, job: { ...job, phase: "waiting_for_key" } }),
+    );
+    expect(screen.getByText("API 키를 저장하면 녹음 3개를 전사합니다")).toBeInTheDocument();
+    expect(run()).toBeDisabled();
+    noKey.unmount();
+
+    const rejected = renderView(
+      onServer("rejected", { enabled: true, job: { ...job, phase: "waiting_for_key" } }),
+    );
+    expect(screen.getByText("새 API 키를 저장하면 녹음 3개를 전사합니다")).toBeInTheDocument();
+    expect(run(), "a rejected key can be tried again").toBeEnabled();
+    rejected.unmount();
+
+    const { actions } = renderView(
+      onServer("saved", { enabled: true, job: { ...job, phase: "waiting_for_server" } }),
+    );
+    expect(screen.getByText("서버에 연결되면 녹음 3개를 전사합니다")).toBeInTheDocument();
+    fireEvent.click(run());
+    expect(actions.transcribeNow).toHaveBeenCalledOnce();
+  });
+
+  it("detects a language the server does not know, and keeps it for Whisper", () => {
+    renderView(onServer("saved", { whisper: { ...fresh.whisper, language: "th" } }));
+    const language = screen.getByRole("combobox", { name: "언어" });
+    expect(language).toHaveValue("auto");
+    expect(language).toHaveAccessibleDescription(/태국어.*자동으로 감지합니다/);
+    expect(within(language).getByRole("option", { name: "한국어" })).toBeInTheDocument();
+    expect(within(language).queryByRole("option", { name: "태국어" })).not.toBeInTheDocument();
+  });
+
+  it("resets the whisper options without the language", async () => {
+    const { actions } = renderView({
+      ...fresh,
+      whisper: { ...fresh.whisper, language: "ko", beam_size: 2 },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "고급 옵션" }));
+    fireEvent.click(screen.getByRole("button", { name: "Whisper 옵션 기본값으로" }));
+    await waitFor(() =>
+      expect(actions.saveTranscriptionOptions).toHaveBeenCalledWith(
+        expect.objectContaining({ whisper: { ...fresh.whisper, language: "ko", beam_size: 5 } }),
+      ),
+    );
   });
 });

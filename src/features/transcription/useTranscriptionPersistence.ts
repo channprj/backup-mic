@@ -17,6 +17,7 @@ export type PendingKey =
   | "dictionary"
   | "translation"
   | "model"
+  | "server_key"
   | "output_folder"
   | "models_folder"
   | "download"
@@ -75,14 +76,15 @@ export function useTranscriptionPersistence(
     return { pending: saving === control, disabled: saving !== undefined && saving !== control };
   }
 
+  /** Resolves to whether Rust accepted the write, so an editor knows to close. */
   async function run(
     key: PendingKey,
     title: string,
     operation: () => Promise<TranscriptionSnapshot | void>,
     patch?: Partial<EditableFields>,
     control: string = key,
-  ) {
-    if (pending.has(key)) return;
+  ): Promise<boolean> {
+    if (pending.has(key)) return false;
     const previous: Partial<EditableFields> = {};
     for (const field of Object.keys(patch ?? {}) as (keyof EditableFields)[]) {
       Object.assign(previous, { [field]: view[field] });
@@ -95,9 +97,11 @@ export function useTranscriptionPersistence(
       if (persisted) {
         setView((current) => (persisted.revision < current.revision ? current : persisted));
       }
+      return true;
     } catch (error) {
       if (patch) setView((current) => ({ ...current, ...previous }));
       setActionError(describeError(error, { fallback: "setting_save_failed", title }));
+      return false;
     } finally {
       markPending(key, null);
     }
@@ -135,26 +139,20 @@ export function useTranscriptionPersistence(
     /** Saves one option; its name is the control that shows the save. */
     saveOptions: (change: OptionsChange) =>
       writeOptions(change, Object.keys(change.whisper ?? change)[0]),
-    resetWhisperOptions: () => writeOptions({ whisper: defaultWhisperOptions }, "reset"),
-    /** Resolves to whether Rust accepted the dictionary, so an editor knows to close. */
-    saveDictionary: async (enabled: boolean, entries: DictionaryEntry[]): Promise<boolean> => {
-      let saved = false;
-      await run(
+    /** The language stays: it is chosen apart from these options and the server uses it too. */
+    resetWhisperOptions: () =>
+      writeOptions(
+        { whisper: { ...defaultWhisperOptions, language: view.whisper.language } },
+        "reset",
+      ),
+    saveDictionary: (enabled: boolean, entries: DictionaryEntry[]) =>
+      run(
         "dictionary",
         "사전을 저장하지 못했습니다",
-        async () => {
-          const persisted = await actions.saveTranscriptionDictionary({
-            enabled,
-            entries,
-          });
-          saved = true;
-          return persisted;
-        },
+        () => actions.saveTranscriptionDictionary({ enabled, entries }),
         { dictionary_enabled: enabled, dictionary: entries },
         enabled === view.dictionary_enabled ? "entries" : "enabled",
-      );
-      return saved;
-    },
+      ),
     saveTranslation: (change: Partial<TranslationSettings>) => {
       const translation = { ...view.translation, ...change };
       return run(
@@ -169,10 +167,17 @@ export function useTranscriptionPersistence(
       run(
         "model",
         "모델을 선택하지 못했습니다",
-        () => actions.selectWhisperModel(modelId),
+        () =>
+          modelId === view.server_model.id
+            ? actions.selectServerModel()
+            : actions.selectWhisperModel(modelId),
         undefined,
         modelId,
       ),
+    saveServerKey: (key: string) =>
+      run("server_key", "API 키를 저장하지 못했습니다", () => actions.saveServerKey(key)),
+    deleteServerKey: () =>
+      run("server_key", "API 키를 삭제하지 못했습니다", () => actions.deleteServerKey()),
     chooseCustomModel: () =>
       run(
         "model",

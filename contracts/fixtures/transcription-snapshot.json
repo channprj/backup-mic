@@ -13,6 +13,12 @@
     "file_display": "~/Library/Application Support/com.channprj.BackupMic/whisper-models/ggml-medium.bin",
     "ready": true
   },
+  "server_model": {
+    "id": "cohere-transcribe-2",
+    "label": "Cohere Transcribe 2",
+    "host": "transcribe.chann.dev",
+    "key": "saved"
+  },
   "models": [
     {
       "id": "tiny",

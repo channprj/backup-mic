@@ -9,7 +9,7 @@ import {
   SettingsSection,
 } from "../backup/SettingsControls";
 import type { WhisperOptions } from "./contracts";
-import { decoderChoices, languageChoices, samplingChoices, threadChoices } from "./options";
+import { decoderChoices, samplingChoices, threadChoices } from "./options";
 import type { RowState } from "./useTranscriptionPersistence";
 
 /** How whisper reads a recording: the few choices people make, and the rest folded away. */
@@ -28,17 +28,8 @@ export function WhisperOptionsSection({
     <SettingsSection
       id="whisper-options-title"
       title="Whisper 옵션"
-      description="언어와 디코딩 방식을 조정합니다. 바꾼 값은 다음 녹음부터 적용됩니다."
+      description="디코딩 방식을 조정합니다. 바꾼 값은 다음 녹음부터 적용됩니다."
     >
-      <SettingChoiceRow
-        id="whisper-language"
-        label="언어"
-        description="자동 감지는 녹음 앞부분으로 언어를 판단합니다."
-        value={whisper.language}
-        choices={languageChoices}
-        {...row("language")}
-        onChange={(language) => onChange({ language })}
-      />
       <SettingChoiceRow
         id="whisper-sampling"
         label="디코딩 방식"
@@ -195,7 +186,7 @@ export function WhisperOptionsSection({
         />
         <SettingField
           label="기본값으로 되돌리기"
-          description="언어와 디코딩 방식을 포함한 모든 Whisper 옵션을 처음 값으로 바꿉니다."
+          description="디코딩 방식을 포함한 모든 Whisper 옵션을 처음 값으로 바꿉니다."
           pending={row("reset").pending}
         >
           <Button

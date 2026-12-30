@@ -1,5 +1,6 @@
 import { describe, expect, test } from "vitest";
 import transcriptionFixture from "../../../../contracts/fixtures/transcription-snapshot.json";
+import { saveServerKey } from "../client";
 import {
   translationSettingsSchema,
   transcriptionDictionarySchema,
@@ -30,6 +31,35 @@ describe("transcription contracts", () => {
         whisper: { ...transcriptionFixture.whisper, vad: true },
       }).success,
     ).toBe(false);
+  });
+
+  test("reads the server model and its queue states", () => {
+    const { server_model, job } = transcriptionFixture;
+    const { id, label } = server_model;
+    for (const phase of ["waiting_for_key", "waiting_for_server"]) {
+      expect(
+        transcriptionSnapshotSchema.safeParse({
+          ...transcriptionFixture,
+          selected_model: { source: "server", id, label, file_display: null, ready: true },
+          job: { ...job, phase },
+        }).success,
+      ).toBe(true);
+    }
+    for (const refused of [{ key: "sk-anything" }, { secret: "x" }]) {
+      expect(
+        transcriptionSnapshotSchema.safeParse({
+          ...transcriptionFixture,
+          server_model: { ...server_model, ...refused },
+        }).success,
+        JSON.stringify(refused),
+      ).toBe(false);
+    }
+  });
+
+  test("never sends text that cannot be a key", () => {
+    for (const refused of ["", "a".repeat(19), "a".repeat(201), `${"a".repeat(20)}\n`, "a b".repeat(9)]) {
+      expect(() => saveServerKey(refused), JSON.stringify(refused)).toThrow("pattern");
+    }
   });
 
   test("mirrors the Rust defaults and ranges for whisper options", () => {

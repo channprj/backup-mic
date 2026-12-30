@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { z } from "zod";
 import {
+  serverKeyPattern,
   transcriptionDictionarySchema,
   transcriptionFolderSchema,
   transcriptionOptionsSchema,
@@ -55,6 +56,20 @@ export function saveTranslationSettings(
   return invokeSnapshot("save_translation_settings", {
     translation: translationSettingsSchema.parse(translation),
   });
+}
+
+export function selectServerModel(): Promise<TranscriptionSnapshot> {
+  return invokeSnapshot("select_server_model");
+}
+
+export function saveServerKey(key: string): Promise<TranscriptionSnapshot> {
+  return invokeSnapshot("save_server_key", {
+    key: z.string().regex(serverKeyPattern).parse(key),
+  });
+}
+
+export function deleteServerKey(): Promise<TranscriptionSnapshot> {
+  return invokeSnapshot("delete_server_key");
 }
 
 export function selectWhisperModel(
@@ -127,6 +142,9 @@ export const transcriptionClient = {
   saveTranscriptionOptions,
   saveTranscriptionDictionary,
   saveTranslationSettings,
+  selectServerModel,
+  saveServerKey,
+  deleteServerKey,
   selectWhisperModel,
   chooseCustomWhisperModel,
   chooseTranscriptionFolder,

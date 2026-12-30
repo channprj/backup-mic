@@ -27,6 +27,44 @@ const setup = appSnapshotSchema.parse({
 
 const previews: Record<string, AppSnapshot> = { complete, copying, error: failure, setup };
 
+const whisper = transcriptionSnapshotSchema.parse(transcriptionFixture);
+
+/** The server model at rest, with its key and its queue in the given state. */
+function onServer(
+  key: TranscriptionSnapshot["server_model"]["key"] = "saved",
+  job: Partial<TranscriptionSnapshot["job"]> = {
+    phase: "idle",
+    current_item: null,
+    percent: 0,
+    queued_count: 0,
+  },
+): TranscriptionSnapshot {
+  const { id, label } = whisper.server_model;
+  return {
+    ...whisper,
+    selected_model: { source: "server", id, label, file_display: null, ready: key === "saved" },
+    server_model: { ...whisper.server_model, key },
+    download: null,
+    job: { ...whisper.job, failed_count: 0, ...job },
+    error: null,
+  };
+}
+
+const waiting = { current_item: null, percent: 0, queued_count: 3 };
+
+/** What `?transcription=` starts from; anything else is the committed fixture, on Whisper. */
+const transcriptionPreviews: Record<string, TranscriptionSnapshot> = {
+  server: onServer(),
+  "server-no-key": onServer("missing", { ...waiting, phase: "waiting_for_key" }),
+  "server-rejected-key": onServer("rejected", { ...waiting, phase: "waiting_for_key" }),
+  "server-waiting": onServer("saved", { ...waiting, phase: "waiting_for_server" }),
+  "server-transcribing": onServer("saved", {}),
+  "server-other-language": {
+    ...onServer(),
+    whisper: { ...whisper.whisper, language: "th" },
+  },
+};
+
 function Preview() {
   const initial = new URLSearchParams(window.location.search).get("state") ?? "complete";
   const [snapshot, setSnapshot] = useState(previews[initial] ?? complete);
@@ -142,11 +180,10 @@ function Preview() {
   );
 }
 
-/** The transcribe tab over the committed fixture, with every write applied locally. */
+/** The transcribe tab over one of its previews, with every write applied locally. */
 function TranscriptionPreview() {
-  const [snapshot, setSnapshot] = useState<TranscriptionSnapshot>(() =>
-    transcriptionSnapshotSchema.parse(transcriptionFixture),
-  );
+  const initial = new URLSearchParams(window.location.search).get("transcription") ?? "whisper";
+  const [snapshot, setSnapshot] = useState(transcriptionPreviews[initial] ?? whisper);
   const actions = useMemo<TranscriptionActions>(() => {
     const apply = async (change: Partial<TranscriptionSnapshot>) => {
       const next = { ...snapshot, ...change, revision: snapshot.revision + 1 };
@@ -160,6 +197,15 @@ function TranscriptionPreview() {
       saveTranscriptionDictionary: ({ enabled, entries }) =>
         apply({ dictionary_enabled: enabled, dictionary: entries }),
       saveTranslationSettings: (translation) => apply({ translation }),
+      selectServerModel: () =>
+        apply({ selected_model: onServer(snapshot.server_model.key).selected_model }),
+      saveServerKey: async () => {
+        // Rust asks the server first, so the row is seen checking the key.
+        await new Promise((resolve) => setTimeout(resolve, 1_500));
+        return apply({ server_model: { ...snapshot.server_model, key: "saved" } });
+      },
+      deleteServerKey: () =>
+        apply({ server_model: { ...snapshot.server_model, key: "missing" } }),
       selectWhisperModel: (id) =>
         apply({
           selected_model: {

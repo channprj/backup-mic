@@ -261,6 +261,15 @@ export function errorCopy(messageCode: string) {
       title: "Whisper 모델을 불러오지 못했습니다",
       detail: "모델 파일이 손상됐거나 옮겨졌습니다. 다시 다운로드하거나 다른 모델을 선택해 주세요.",
     },
+    server_key_rejected: {
+      title: "서버가 API 키를 거부했습니다",
+      detail:
+        "키를 빠짐없이 복사했는지, 사용 승인을 받은 계정의 키인지 transcribe.chann.dev에서 확인해 주세요.",
+    },
+    server_key_storage_failed: {
+      title: "키체인을 사용하지 못했습니다",
+      detail: "macOS의 키체인 접근 앱에서 로그인 키체인이 잠겨 있는지 확인한 뒤 다시 시도해 주세요.",
+    },
     transcription_folder_invalid: {
       title: "이 폴더는 사용할 수 없습니다",
       detail: "연결된 녹음기나 디스크 최상위가 아닌 폴더를 선택해 주세요.",

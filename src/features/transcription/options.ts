@@ -30,6 +30,16 @@ export const languageChoices: ReadonlyArray<{ value: string; label: string }> = 
   { value: "uk", label: "우크라이나어" },
 ];
 
+/** The languages the server can be told to expect; it ignores any other. */
+const serverLanguages: ReadonlySet<string> = new Set([
+  "ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh",
+]);
+
+export const isServerLanguage = (language: string) =>
+  language === "auto" || serverLanguages.has(language);
+
+export const serverLanguageChoices = languageChoices.filter(({ value }) => isServerLanguage(value));
+
 /** Translation targets: the same languages, without automatic detection. */
 export const translationLanguageChoices = languageChoices.filter(
   (choice) => choice.value !== "auto",
@@ -90,9 +100,10 @@ export const defaultWhisperOptions: TranscriptionSnapshot["whisper"] = {
   condition_on_previous_text: false,
 };
 
-export const defaultModelId = "medium";
+/** The Whisper model suggested to most people. */
+export const suggestedModelId = "medium";
 
-/** A multilingual model about a third the size of the default, suggested to save memory. */
+/** A multilingual model about a third the size of the one above, suggested to save memory. */
 export const lightModelId = "large-v3-turbo-q5_0";
 
 /** One line describing what the queue is doing. */
@@ -106,6 +117,10 @@ export function jobSummary(snapshot: TranscriptionSnapshot) {
       return `모델이 준비되면 녹음 ${job.queued_count}개를 전사합니다`;
     case "waiting_for_backup":
       return "백업이 끝나면 전사를 이어갑니다";
+    case "waiting_for_key":
+      return `${snapshot.server_model.key === "rejected" ? "새 " : ""}API 키를 저장하면 녹음 ${job.queued_count}개를 전사합니다`;
+    case "waiting_for_server":
+      return `서버에 연결되면 녹음 ${job.queued_count}개를 전사합니다`;
     case "idle":
       return "새 녹음이 백업되면 전사합니다";
   }

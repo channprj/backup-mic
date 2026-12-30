@@ -91,6 +91,9 @@ export const translationSettingsSchema = z
   })
   .strict();
 
+/** What an API key looks like, so that a wrong paste is refused before anything is sent. */
+export const serverKeyPattern = /^[A-Za-z0-9_-]{20,200}$/u;
+
 export const transcriptionOptionsSchema = z
   .object({
     include_existing_recordings: z.boolean(),
@@ -124,6 +127,8 @@ export const transcriptionPhaseSchema = z.enum([
   "idle",
   "waiting_for_model",
   "waiting_for_backup",
+  "waiting_for_key",
+  "waiting_for_server",
   "transcribing",
 ]);
 
@@ -138,11 +143,19 @@ export const transcriptionSnapshotSchema = z
     models_directory_is_default: z.boolean(),
     selected_model: z
       .object({
-        source: z.enum(["catalog", "custom"]),
+        source: z.enum(["server", "catalog", "custom"]),
         id: z.string().min(1).max(64).nullable(),
         label: z.string().max(128),
-        file_display: z.string().min(1).max(2048),
+        file_display: z.string().min(1).max(2048).nullable(),
         ready: z.boolean(),
+      })
+      .strict(),
+    server_model: z
+      .object({
+        id: z.string().min(1).max(64),
+        label: z.string().min(1).max(128),
+        host: z.string().min(1).max(253),
+        key: z.enum(["missing", "saved", "rejected"]),
       })
       .strict(),
     models: z.array(whisperModelSchema).max(64),

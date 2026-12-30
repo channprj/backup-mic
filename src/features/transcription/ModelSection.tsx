@@ -10,7 +10,8 @@ import { formatBytes } from "../backup/format";
 import { FoldedRows, SettingField, SettingsSection } from "../backup/SettingsControls";
 import type { TranscriptionSnapshot, WhisperModel } from "./contracts";
 import { FolderSetting } from "./FolderSetting";
-import { defaultModelId, lightModelId } from "./options";
+import { lightModelId, suggestedModelId } from "./options";
+import { ServerKeyRow } from "./ServerKeyRow";
 import type { useTranscriptionPersistence } from "./useTranscriptionPersistence";
 
 /** The radio value of a model file the user picked; catalog ids never contain a slash. */
@@ -19,7 +20,7 @@ const customModel = "custom/file";
 /**
  * Which model transcribes, and what is on disk.
  *
- * The catalog has many sizes, so only the ones that matter now are listed: the selected one, the
+ * Whisper has many sizes, so only the ones that matter now are listed: the selected one, the
  * two suggestions, and whatever is installed or on its way. The rest are one click away.
  */
 export function ModelSection({
@@ -30,11 +31,13 @@ export function ModelSection({
   const { view, pending } = persistence;
   const saving = pending.get("model");
   const selected = view.selected_model;
+  const server = view.server_model;
+  const onServer = selected.source === "server";
   const inShortList = (model: WhisperModel) =>
     model.installed ||
     model.id === selected.id ||
     model.id === view.download?.model_id ||
-    model.id === defaultModelId ||
+    model.id === suggestedModelId ||
     model.id === lightModelId;
   // While every model is in view, choosing one must not move its row away from the pointer.
   const [heldList, setHeldList] = useState<ReadonlySet<string> | null>(null);
@@ -54,50 +57,8 @@ export function ModelSection({
     />
   );
 
-  return (
-    <SettingsSection
-      id="whisper-model-title"
-      title="Whisper 모델"
-      description="전사할 때만 메모리에 올리고 끝나면 비웁니다. 용량이 큰 모델일수록 메모리를 더 씁니다."
-    >
-      <RadioGroup
-        className="gap-0 divide-y"
-        aria-label="Whisper 모델"
-        value={
-          saving && saving !== "file"
-            ? saving
-            : selected.source === "custom"
-              ? customModel
-              : (selected.id ?? "")
-        }
-        onValueChange={(id) => void persistence.selectModel(id)}
-      >
-        {selected.source === "custom" ? (
-          <ModelField
-            value={customModel}
-            label={selected.label}
-            description={selected.file_display}
-          >
-            <Badge variant={selected.ready ? "secondary" : "outline"}>
-              {selected.ready ? "준비됨" : "파일 없음"}
-            </Badge>
-          </ModelField>
-        ) : null}
-        {view.models.filter(isListed).map(row)}
-        {others.length > 0 ? (
-          <FoldedRows
-            label={`다른 모델 ${others.length}개 보기`}
-            openLabel="다른 모델 접기"
-            onOpenChange={(open) =>
-              setHeldList(
-                open ? new Set(view.models.filter(inShortList).map(({ id }) => id)) : null,
-              )
-            }
-          >
-            {others.map(row)}
-          </FoldedRows>
-        ) : null}
-      </RadioGroup>
+  const whisperFiles = (
+    <>
       <SettingField
         label="모델 파일 직접 선택"
         description="이미 가지고 있는 whisper.cpp ggml 모델(.bin)을 사용합니다."
@@ -121,6 +82,69 @@ export function ModelSection({
         locked={view.download !== null}
         persistence={persistence}
       />
+    </>
+  );
+
+  return (
+    <SettingsSection
+      id="transcription-model-title"
+      title="전사 모델"
+      description="Whisper는 이 Mac에서 전사합니다. 전사할 때만 메모리에 올리며, 용량이 큰 모델일수록 더 씁니다."
+    >
+      <RadioGroup
+        className="gap-0 divide-y"
+        aria-label="전사 모델"
+        value={
+          saving && saving !== "file"
+            ? saving
+            : selected.source === "custom"
+              ? customModel
+              : (selected.id ?? "")
+        }
+        onValueChange={(id) => void persistence.selectModel(id)}
+      >
+        <ModelField
+          value={server.id}
+          label={server.label}
+          badge="기본값"
+          saving={saving === server.id}
+          description={`${server.host} 서버에서 전사해 메모리를 거의 쓰지 않습니다.`}
+        >
+          {onServer ? null : (
+            <Badge variant={server.key === "saved" ? "secondary" : "outline"}>
+              {server.key === "saved" ? "준비됨" : "키 필요"}
+            </Badge>
+          )}
+        </ModelField>
+        {onServer ? <ServerKeyRow persistence={persistence} /> : null}
+        {selected.source === "custom" ? (
+          <ModelField
+            value={customModel}
+            label={selected.label}
+            description={selected.file_display}
+          >
+            <Badge variant={selected.ready ? "secondary" : "outline"}>
+              {selected.ready ? "준비됨" : "파일 없음"}
+            </Badge>
+          </ModelField>
+        ) : null}
+        {view.models.filter(isListed).map(row)}
+        {others.length > 0 || onServer ? (
+          <FoldedRows
+            label={onServer ? "Whisper 모델과 폴더 더 보기" : `다른 모델 ${others.length}개 보기`}
+            openLabel={onServer ? "Whisper 모델과 폴더 접기" : "다른 모델 접기"}
+            onOpenChange={(open) =>
+              setHeldList(
+                open ? new Set(view.models.filter(inShortList).map(({ id }) => id)) : null,
+              )
+            }
+          >
+            {others.map(row)}
+            {onServer ? whisperFiles : null}
+          </FoldedRows>
+        ) : null}
+      </RadioGroup>
+      {onServer ? null : whisperFiles}
     </SettingsSection>
   );
 }
@@ -152,18 +176,13 @@ function ModelRow({
     <ModelField
       value={model.id}
       label={model.label}
-      badge={
-        model.id === defaultModelId
-          ? "기본값"
-          : model.id === lightModelId
-            ? "메모리 절약"
-            : undefined
-      }
+      badge={model.id === lightModelId ? "메모리 절약" : undefined}
       saving={saving}
       description={
         percent !== null && received !== null
           ? `${formatBytes(received)} / ${formatBytes(model.byte_count)} · ${percent}%`
           : [
+              "Whisper",
               formatBytes(model.byte_count),
               model.english_only ? "영어 전용" : "다국어",
               model.quantized ? "양자화" : null,
@@ -224,11 +243,11 @@ function ModelField({
   label: string;
   badge?: string;
   saving?: boolean;
-  description: string;
+  description: string | null;
   progress?: ReactNode;
   children: ReactNode;
 }) {
-  const id = `whisper-model-${value.replace("/", "-")}`;
+  const id = `transcription-model-${value.replace("/", "-")}`;
   return (
     <Field
       orientation="horizontal"

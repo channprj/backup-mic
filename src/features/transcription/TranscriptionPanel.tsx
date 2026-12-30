@@ -9,6 +9,7 @@ import { cn, enter } from "@/lib/utils";
 import { SnapshotUnavailable } from "../backup/FailureAlert";
 import { errorCopy, formatTime } from "../backup/format";
 import {
+  SettingChoiceRow,
   SettingField,
   SettingRow,
   SettingsPane,
@@ -19,7 +20,13 @@ import type { TranscriptFormats, TranscriptionSnapshot } from "./contracts";
 import { DictionarySection } from "./DictionarySection";
 import { FolderSetting } from "./FolderSetting";
 import { ModelSection } from "./ModelSection";
-import { formatChoices, jobSummary } from "./options";
+import {
+  formatChoices,
+  isServerLanguage,
+  jobSummary,
+  languageChoices,
+  serverLanguageChoices,
+} from "./options";
 import { TranslationSection } from "./TranslationSection";
 import { useTranscriptionPersistence, type RowState } from "./useTranscriptionPersistence";
 import { useTranscriptionSnapshot } from "./useTranscriptionSnapshot";
@@ -63,6 +70,9 @@ export function TranscriptionView({
   const persistence = useTranscriptionPersistence(snapshot, actions);
   const { view, pending, rowState } = persistence;
   const [editingDictionary, setEditingDictionary] = useState(false);
+  const onServer = view.selected_model.source === "server";
+  const { language } = view.whisper;
+  const languageKnown = !onServer || isServerLanguage(language);
   const failure =
     persistence.actionError ??
     (view.error
@@ -74,7 +84,11 @@ export function TranscriptionView({
       <SettingsSection
         id="transcription-title"
         title="전사"
-        description="백업한 녹음을 이 Mac의 Whisper로 전사합니다. 녹음은 외부로 보내지 않습니다."
+        description={
+          onServer
+            ? `백업한 녹음과 사전 단어를 ${view.server_model.host}로 보내 전사합니다. 전사를 끄면 보내지 않습니다.`
+            : "백업한 녹음을 이 Mac의 Whisper로 전사합니다. 녹음은 외부로 보내지 않습니다."
+        }
       >
         <SettingRow
           id="transcription-enabled"
@@ -99,6 +113,21 @@ export function TranscriptionView({
           onChange={(include) =>
             void persistence.saveOptions({ include_existing_recordings: include })
           }
+        />
+        <SettingChoiceRow
+          id="transcription-language"
+          label="언어"
+          description={
+            !languageKnown
+              ? `고른 언어(${languageChoices.find(({ value }) => value === language)?.label ?? language})는 서버가 지원하지 않아 자동으로 감지합니다.`
+              : onServer
+                ? "자동 감지는 서버가 녹음을 듣고 언어를 판단합니다."
+                : "자동 감지는 녹음 앞부분으로 언어를 판단합니다."
+          }
+          value={languageKnown ? language : "auto"}
+          choices={onServer ? serverLanguageChoices : languageChoices}
+          {...rowState("options", "language")}
+          onChange={(next) => void persistence.saveOptions({ whisper: { language: next } })}
         />
         <FormatsRow
           formats={view.formats}
@@ -137,12 +166,14 @@ export function TranscriptionView({
         onSave={(change) => void persistence.saveTranslation(change)}
       />
 
-      <WhisperOptionsSection
-        whisper={view.whisper}
-        row={(field) => rowState("options", field)}
-        onChange={(whisper) => void persistence.saveOptions({ whisper })}
-        onReset={() => void persistence.resetWhisperOptions()}
-      />
+      {onServer ? null : (
+        <WhisperOptionsSection
+          whisper={view.whisper}
+          row={(field) => rowState("options", field)}
+          onChange={(whisper) => void persistence.saveOptions({ whisper })}
+          onReset={() => void persistence.resetWhisperOptions()}
+        />
+      )}
     </SettingsPane>
   );
 }
@@ -206,6 +237,8 @@ function JobRow({
 }) {
   const { job } = view;
   const transcribing = job.phase === "transcribing";
+  // A rejected key can be tried again, but without one there is nothing to try.
+  const keyMissing = job.phase === "waiting_for_key" && view.server_model.key === "missing";
   // Decoding and loading the model come first and can take minutes on a busy Mac.
   const preparing = job.percent === 0;
   const lastCompleted = formatTime(job.last_completed_at);
@@ -239,7 +272,11 @@ function JobRow({
             </Button>
           </>
         ) : (
-          <Button variant="outline" disabled={pending || !view.enabled} onClick={onRun}>
+          <Button
+            variant="outline"
+            disabled={pending || !view.enabled || keyMissing}
+            onClick={onRun}
+          >
             {pending ? <Spinner /> : <PlayIcon />}
             지금 전사
           </Button>

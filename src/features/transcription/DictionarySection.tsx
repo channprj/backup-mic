@@ -98,7 +98,7 @@ export function DictionarySection({
       <SettingRow
         id="dictionary-enabled"
         label="사전 사용"
-        description="정식 표기를 Whisper에 힌트로 주고, 별칭은 저장하기 전에 정식 표기로 바꿉니다."
+        description="정식 표기를 전사 모델에 힌트로 주고, 별칭은 저장하기 전에 정식 표기로 바꿉니다."
         checked={enabled}
         {...row}
         onChange={(next) => void onSave(next, entries)}
