@@ -381,7 +381,7 @@ pub async fn reset_transcription_folder(
     .await
 }
 
-/// Opens a folder in Finder, creating a default one that has not been used yet.
+/// Opens a folder in Finder, creating one that has not been used yet.
 #[tauri::command]
 pub async fn open_transcription_folder(
     app: AppHandle,
@@ -390,12 +390,23 @@ pub async fn open_transcription_folder(
 ) -> Result<(), PublicError> {
     let operation = "open_transcription_folder";
     let path = service.folder(folder);
-    std::fs::create_dir_all(&path).map_err(|_| {
+    let created = match folder {
+        TranscriptionFolder::Output => service.create_output_folder(&path),
+        TranscriptionFolder::Models => std::fs::create_dir_all(&path),
+    };
+    created.map_err(|_| {
+        let backup_folder_is_gone = folder == TranscriptionFolder::Output
+            && service.settings().output_directory.is_none()
+            && !service.app_state().destination().is_dir();
         adapter(
             service.inner(),
             operation,
             "folder_create",
-            "open_folder_failed",
+            if backup_folder_is_gone {
+                "destination_folder_missing"
+            } else {
+                "open_folder_failed"
+            },
         )
     })?;
     app.opener()

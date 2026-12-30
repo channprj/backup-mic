@@ -20,7 +20,7 @@ mod worker;
 
 use std::{
     collections::{HashMap, HashSet},
-    fs,
+    fs, io,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -58,13 +58,18 @@ const DOWNLOAD_PUBLISH_INTERVAL: Duration = Duration::from_millis(500);
 /// How long a quitting app waits for the queue to stop what it is running.
 const STOP_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// The folder for transcripts inside the backup folder, until the user picks another one.
+const TRANSCRIPTS_FOLDER: &str = "transcripts";
+
 /// The folders the app works with unless the user picks others.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TranscriptionDefaults {
     pub models_directory: PathBuf,
     /// The files of the model that comes with the app.
     pub tiny_asr_directory: PathBuf,
-    pub output_directory: PathBuf,
+    /// Where transcripts can be from before they went into the backup folder. One that is there
+    /// is not written again.
+    pub former_output_directory: PathBuf,
 }
 
 #[derive(Clone)]
@@ -179,10 +184,19 @@ impl TranscriptionService {
         match folder {
             TranscriptionFolder::Output => settings
                 .output_directory
-                .unwrap_or_else(|| self.inner.defaults.output_directory.clone()),
+                .unwrap_or_else(|| self.inner.state.destination().join(TRANSCRIPTS_FOLDER)),
             TranscriptionFolder::Models => settings
                 .models_directory
                 .unwrap_or_else(|| self.inner.defaults.models_directory.clone()),
+        }
+    }
+
+    /// Creates a folder for transcripts, unless it would be inside a backup folder that is gone.
+    pub fn create_output_folder(&self, path: &Path) -> io::Result<()> {
+        if self.settings().output_directory.is_some() {
+            fs::create_dir_all(path)
+        } else {
+            output::create_in_backup_folder(path)
         }
     }
 
@@ -662,7 +676,7 @@ mod tests {
             TranscriptionDefaults {
                 models_directory: root.path().join("whisper-models"),
                 tiny_asr_directory: root.path().join("tinyasr"),
-                output_directory: root.path().join("Backup Mic Transcripts"),
+                former_output_directory: root.path().join("Backup Mic Transcripts"),
             },
             // Nothing listens there, so a key is saved without an answer about it.
             Server {
@@ -784,6 +798,25 @@ mod tests {
         let stored = service.app_state().ledger.lock();
         let stored = stored.read_transcription_settings().unwrap();
         assert_eq!(stored.server_account, None);
+    }
+
+    #[test]
+    fn transcripts_go_into_the_current_backup_folder_unless_the_user_chose_another() {
+        let (service, root) = service();
+        let backup = root.path().join("Backup Mic");
+        assert_eq!(service.output_directory(), backup.join("transcripts"));
+        let display = service.snapshot().output_directory_display;
+        assert!(display.ends_with("Backup Mic/transcripts"), "{display}");
+        assert!(!backup.join("transcripts").exists(), "nothing to put there");
+
+        let chosen = root.path().join("Chosen");
+        service
+            .update_settings("2026-10-28T01:00:00Z", |settings| {
+                settings.output_directory = Some(chosen.clone());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(service.output_directory(), chosen);
     }
 
     #[test]

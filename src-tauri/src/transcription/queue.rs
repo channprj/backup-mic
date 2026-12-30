@@ -23,6 +23,7 @@ use backup_core::{
 use time::{OffsetDateTime, PrimitiveDateTime, UtcOffset, format_description::well_known::Rfc3339};
 
 use super::{
+    TRANSCRIPTS_FOLDER,
     engine::{EngineError, LocalModel, Segment, Transcript, TranscriptionEngine},
     output::{TranscriptMeta, missing_formats, write_transcript},
     timeline::{StartSource, local_modified_time, recording_start, source_label, start_from_name},
@@ -43,6 +44,8 @@ pub struct Candidate {
     pub recording_id: String,
     pub relative_path: PathBuf,
     pub audio_path: PathBuf,
+    /// The folder its transcripts go to, laid out like the backup folder.
+    pub output_root: PathBuf,
     pub missing: Vec<TranscriptFormat>,
     /// The selected formats with no translation file yet; empty when translation is off.
     pub missing_translations: Vec<TranscriptFormat>,
@@ -69,11 +72,14 @@ impl Candidate {
 /// A recording is left out while its M4A conversion is pending (the WAV is about to be
 /// superseded), when it holds no audio, when it was verified before transcription was switched
 /// on and the backlog was not asked for, or when it already failed during this app session.
+///
+/// Without a folder the user chose, a transcript goes into the backup folder its recording is in,
+/// and one that is still in `former_output` counts as written.
 pub fn pending_candidates(
     recordings: Vec<VerifiedRecording>,
     settings: &TranscriptionSettings,
     destination: &Path,
-    output_root: &Path,
+    former_output: &Path,
     skipped: &HashSet<String>,
     labels: &SourceLabels,
 ) -> Vec<Candidate> {
@@ -106,14 +112,24 @@ pub fn pending_candidates(
                 })
         })
         .filter_map(|recording| {
-            let audio_path = destination.join(&recording.artifact.relative_path);
+            let folder = recording.archive_root.as_deref().unwrap_or(destination);
+            let audio_path = folder.join(&recording.artifact.relative_path);
+            let chosen_output = settings.output_directory.as_deref();
+            let output_root =
+                chosen_output.map_or_else(|| folder.join(TRANSCRIPTS_FOLDER), Path::to_owned);
             let is_file = fs::symlink_metadata(&audio_path)
                 .is_ok_and(|metadata| metadata.file_type().is_file());
             let relative = &recording.artifact.relative_path;
-            let missing = missing_formats(output_root, relative, &formats, None);
-            let missing_translations = translated_into.map_or_else(Vec::new, |language| {
-                missing_formats(output_root, relative, &formats, Some(language))
-            });
+            let missing_in = |language| {
+                let missing = missing_formats(&output_root, relative, &formats, language);
+                match chosen_output {
+                    Some(_) => missing,
+                    None => missing_formats(former_output, relative, &missing, language),
+                }
+            };
+            let missing = missing_in(None);
+            let missing_translations =
+                translated_into.map_or_else(Vec::new, |language| missing_in(Some(language)));
             (is_file && !(missing.is_empty() && missing_translations.is_empty())).then(|| {
                 let source_name = recording
                     .source_relative_path
@@ -143,6 +159,7 @@ pub fn pending_candidates(
                     recording_id: recording.id,
                     relative_path: recording.artifact.relative_path,
                     audio_path,
+                    output_root,
                     missing,
                     missing_translations,
                 };
@@ -176,7 +193,6 @@ pub struct Finished {
 
 /// Everything one transcription needs besides the recording itself.
 pub struct Job<'a> {
-    pub output_root: &'a Path,
     /// The model to load, unless it runs on the server.
     pub model: Option<&'a LocalModel>,
     pub model_label: &'a str,
@@ -224,7 +240,7 @@ pub fn transcribe_one(
     let mut files_written = 0;
     if !candidate.missing.is_empty() {
         files_written = write_transcript(
-            job.output_root,
+            &candidate.output_root,
             &candidate.relative_path,
             &candidate.missing,
             &transcript,
@@ -240,7 +256,7 @@ pub fn transcribe_one(
     {
         let translated = translate_transcript(&transcript, translation, job, engine)?;
         files_translated = write_transcript(
-            job.output_root,
+            &candidate.output_root,
             &candidate.relative_path,
             &candidate.missing_translations,
             &translated,
@@ -372,6 +388,14 @@ mod tests {
             }
         }
 
+        /// Settings that write to this fixture's output folder.
+        fn chosen(&self, settings: TranscriptionSettings) -> TranscriptionSettings {
+            TranscriptionSettings {
+                output_directory: Some(self.output.path().to_owned()),
+                ..settings
+            }
+        }
+
         fn pending(
             &self,
             recordings: Vec<VerifiedRecording>,
@@ -379,9 +403,9 @@ mod tests {
         ) -> Vec<String> {
             pending_candidates(
                 recordings,
-                settings,
+                &self.chosen(settings.clone()),
                 self.destination.path(),
-                self.output.path(),
+                Path::new("/former"),
                 &HashSet::new(),
                 &SourceLabels::default(),
             )
@@ -445,14 +469,67 @@ mod tests {
     }
 
     #[test]
+    fn without_a_chosen_folder_transcripts_go_into_the_backup_folder_of_each_recording() {
+        let current = Fixture::new(&["DJI/new.m4a"]);
+        let earlier = Fixture::new(&["DJI/old.m4a"]);
+        let mut old = recording("old", "DJI/old.m4a", "2026-10-28T02:00:00Z");
+        old.archive_root = Some(earlier.destination.path().to_owned());
+        let new = recording("new", "DJI/new.m4a", "2026-10-28T03:00:00Z");
+        let former = tempfile::tempdir().unwrap();
+        let pending = |settings: &TranscriptionSettings| {
+            pending_candidates(
+                vec![old.clone(), new.clone()],
+                settings,
+                current.destination.path(),
+                former.path(),
+                &HashSet::new(),
+                &SourceLabels::default(),
+            )
+        };
+        let settings = translating("en");
+
+        let candidates = pending(&settings);
+        let folders: Vec<_> = candidates
+            .iter()
+            .map(|candidate| (candidate.audio_path.clone(), candidate.output_root.clone()))
+            .collect();
+        let in_folder =
+            |folder: &Path, audio: &str| (folder.join(audio), folder.join("transcripts"));
+        assert_eq!(
+            folders,
+            [
+                in_folder(earlier.destination.path(), "DJI/old.m4a"),
+                in_folder(current.destination.path(), "DJI/new.m4a"),
+            ]
+        );
+
+        // The former default counts file by file, and nothing in it is moved.
+        fs::create_dir(former.path().join("DJI")).unwrap();
+        for name in ["old.txt", "old.srt", "old.en.txt", "new.txt"] {
+            fs::write(former.path().join("DJI").join(name), "done").unwrap();
+        }
+        let candidates = pending(&settings);
+        assert_eq!(candidates[0].missing, []);
+        assert_eq!(candidates[0].missing_translations, [TranscriptFormat::Srt]);
+        assert_eq!(candidates[1].missing, [TranscriptFormat::Srt]);
+        fs::write(former.path().join("DJI/old.en.srt"), "done").unwrap();
+        assert_eq!(pending(&settings).len(), 1);
+
+        let chosen = pending(&current.chosen(settings));
+        assert_eq!(chosen.len(), 2, "a chosen folder is complete by itself");
+        assert_eq!(chosen[0].output_root, current.output.path());
+        assert_eq!(chosen[0].audio_path, folders[0].0);
+    }
+
+    #[test]
     fn a_recording_that_failed_this_session_is_not_retried_in_a_loop() {
         let fixture = Fixture::new(&["a.m4a"]);
         let skipped = HashSet::from(["a".to_owned()]);
         let pending = pending_candidates(
             vec![recording("a", "a.m4a", "2026-10-28T02:00:00Z")],
-            &enabled_since("2026-10-28T01:00:00Z"),
+            &fixture.chosen(enabled_since("2026-10-28T01:00:00Z")),
             fixture.destination.path(),
-            fixture.output.path(),
+            Path::new("/former"),
             &skipped,
             &SourceLabels::default(),
         );
@@ -516,13 +593,13 @@ mod tests {
     fn a_transcribed_recording_writes_its_missing_files_and_leaves_the_queue() {
         let name = "DJI/TX01_MIC001_20251028_143022.m4a";
         let fixture = Fixture::new(&[name]);
-        let settings = enabled_since("2026-10-28T01:00:00Z");
+        let settings = fixture.chosen(enabled_since("2026-10-28T01:00:00Z"));
         let recordings = vec![recording("a", name, "2026-10-28T02:00:00Z")];
         let candidates = pending_candidates(
             recordings.clone(),
             &settings,
             fixture.destination.path(),
-            fixture.output.path(),
+            Path::new("/former"),
             &HashSet::new(),
             &SourceLabels::default(),
         );
@@ -540,7 +617,6 @@ mod tests {
             }],
         );
         let job = Job {
-            output_root: fixture.output.path(),
             model: None,
             model_label: "Medium",
             options: &settings.whisper,
@@ -578,7 +654,7 @@ mod tests {
     #[test]
     fn a_name_without_a_time_is_stamped_from_the_modification_time_and_rule_name() {
         let fixture = Fixture::new(&["Zoom/ZOOM0001.m4a"]);
-        let settings = enabled_since("2026-10-28T01:00:00Z");
+        let settings = fixture.chosen(enabled_since("2026-10-28T01:00:00Z"));
         let mut zoom = recording("a", "Zoom/ZOOM0001.m4a", "2026-10-28T02:00:00Z");
         zoom.source_relative_path = PathBuf::from("RECORD/FOLDER01/ZOOM0001.WAV");
         // 2025-10-28 15:30:22 at +09:00, written when the one-second take ended.
@@ -591,12 +667,11 @@ mod tests {
             vec![zoom],
             &settings,
             fixture.destination.path(),
-            fixture.output.path(),
+            Path::new("/former"),
             &HashSet::new(),
             &labels,
         );
         let job = Job {
-            output_root: fixture.output.path(),
             model: None,
             model_label: "Medium",
             options: &settings.whisper,
@@ -668,12 +743,12 @@ mod tests {
     fn a_translation_is_written_beside_the_transcript_with_the_same_stamps() {
         let name = "DJI/TX01_MIC001_20251028_143022.m4a";
         let fixture = Fixture::new(&[name]);
-        let settings = translating("en");
+        let settings = fixture.chosen(translating("en"));
         let candidates = pending_candidates(
             vec![recording("a", name, "2026-10-28T02:00:00Z")],
             &settings,
             fixture.destination.path(),
-            fixture.output.path(),
+            Path::new("/former"),
             &HashSet::new(),
             &SourceLabels::default(),
         );
@@ -695,7 +770,6 @@ mod tests {
             }],
         );
         let job = Job {
-            output_root: fixture.output.path(),
             model: None,
             model_label: "Medium",
             options: &settings.whisper,
@@ -737,7 +811,7 @@ mod tests {
                 vec![recording("a", name, "2026-10-28T02:00:00Z")],
                 &settings,
                 fixture.destination.path(),
-                fixture.output.path(),
+                Path::new("/former"),
                 &HashSet::new(),
                 &SourceLabels::default(),
             )
@@ -748,12 +822,12 @@ mod tests {
     #[test]
     fn a_failed_translation_keeps_the_transcript_and_reports_why() {
         let fixture = Fixture::new(&["a.m4a"]);
-        let settings = translating("en");
+        let settings = fixture.chosen(translating("en"));
         let candidates = pending_candidates(
             vec![recording("a", "a.m4a", "2026-10-28T02:00:00Z")],
             &settings,
             fixture.destination.path(),
-            fixture.output.path(),
+            Path::new("/former"),
             &HashSet::new(),
             &SourceLabels::default(),
         );
@@ -772,7 +846,6 @@ mod tests {
                 calls: std::sync::Mutex::new(Vec::new()),
             };
             let job = Job {
-                output_root: fixture.output.path(),
                 model: None,
                 model_label: "Medium",
                 options: &settings.whisper,
@@ -818,17 +891,16 @@ mod tests {
     #[test]
     fn a_cancelled_recording_writes_nothing() {
         let fixture = Fixture::new(&["a.m4a"]);
-        let settings = enabled_since("2026-10-28T01:00:00Z");
+        let settings = fixture.chosen(enabled_since("2026-10-28T01:00:00Z"));
         let candidates = pending_candidates(
             vec![recording("a", "a.m4a", "2026-10-28T02:00:00Z")],
             &settings,
             fixture.destination.path(),
-            fixture.output.path(),
+            Path::new("/former"),
             &HashSet::new(),
             &SourceLabels::default(),
         );
         let job = Job {
-            output_root: fixture.output.path(),
             model: None,
             model_label: "Medium",
             options: &settings.whisper,

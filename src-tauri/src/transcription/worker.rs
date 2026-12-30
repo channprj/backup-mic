@@ -5,7 +5,6 @@
 //! from the ledger before every file, so a change made mid-run applies to the next recording.
 
 use std::{
-    fs,
     sync::{
         Arc, PoisonError,
         atomic::{AtomicBool, Ordering},
@@ -201,7 +200,7 @@ impl TranscriptionService {
                 self.set_phase(app, TranscriptionPhaseDto::WaitingForServer, queued);
                 return;
             };
-            if fs::create_dir_all(self.output_directory()).is_err() {
+            if self.create_output_folder(&candidate.output_root).is_err() {
                 self.fail_pass(app, "transcription_output_failed");
                 return;
             }
@@ -309,7 +308,7 @@ impl TranscriptionService {
             recordings,
             settings,
             &self.inner.state.destination(),
-            &self.output_directory(),
+            &self.inner.defaults.former_output_directory,
             &skipped,
             &SourceLabels {
                 rule_names,
@@ -367,7 +366,6 @@ impl TranscriptionService {
         let result = transcribe_one(
             candidate,
             &Job {
-                output_root: &self.output_directory(),
                 model: self.selected_local_model().as_ref(),
                 model_label: &model_label,
                 options: &settings.whisper,
@@ -474,6 +472,19 @@ impl TranscriptionService {
                 );
                 true
             }
+            Err(error) if !candidate.audio_path.is_file() => {
+                // The backup folder went away. The recording is found again once it is back.
+                self.audit(
+                    AuditLevel::Warning,
+                    "transcription.postponed",
+                    &[
+                        ("item", AuditValue::Text(item_field)),
+                        ("model", AuditValue::Text(model)),
+                        ("reason", AuditValue::Text(error.message_code())),
+                    ],
+                );
+                false
+            }
             Err(error) => {
                 // A missing model fails every recording the same way, so it is not held against
                 // this one. An unreachable Ollama would too, but the transcript was already
@@ -571,6 +582,7 @@ mod tests {
             recording_id: id.to_owned(),
             relative_path: format!("{id}.WAV").into(),
             audio_path: format!("{id}.WAV").into(),
+            output_root: "transcripts".into(),
             missing: Vec::new(),
             missing_translations: Vec::new(),
             source: String::new(),

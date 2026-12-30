@@ -1,5 +1,5 @@
 pub const PRODUCT_NAME: &str = "Backup Mic";
-/// The default transcript folder, created beside the default backup folder in Documents.
+/// A folder in Documents that can hold transcripts from before they went into the backup folder.
 pub const TRANSCRIPTS_FOLDER_NAME: &str = "Backup Mic Transcripts";
 
 pub mod app_state;
@@ -156,7 +156,7 @@ pub fn run() {
                 transcription::TranscriptionDefaults {
                     models_directory: app_data.join("whisper-models"),
                     tiny_asr_directory: app.path().resource_dir()?.join("tinyasr"),
-                    output_directory: documents.join(TRANSCRIPTS_FOLDER_NAME),
+                    former_output_directory: documents.join(TRANSCRIPTS_FOLDER_NAME),
                 },
                 transcription::server::Server::default(),
             );
