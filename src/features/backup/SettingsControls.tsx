@@ -475,11 +475,14 @@ export function FolderRow({
       {/* Side by side they would leave no room for the path in the popover. */}
       <div className="flex items-center gap-2 max-[420px]:flex-col max-[420px]:items-stretch">
         {action}
+        {/* It stays enabled while the folder is being chosen: a disabled button would have lost the
+            keyboard focus by the time the choice is made. */}
         <Button
           variant={chooseLabel ? "default" : "outline"}
           aria-label={chooseLabel ? undefined : `${label} 변경`}
-          disabled={locked}
-          onClick={onChoose}
+          aria-busy={pending}
+          disabled={locked && !pending}
+          onClick={() => !pending && onChoose()}
         >
           {chooseLabel ?? "변경…"}
         </Button>

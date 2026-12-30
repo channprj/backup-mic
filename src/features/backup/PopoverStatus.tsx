@@ -279,7 +279,8 @@ export function StorageStatus({
           </dl>
           {waiting ? null : (
             <Button
-              disabled={pending !== null}
+              aria-busy={working}
+              disabled={pending !== null && !working}
               onClick={
                 problem.status === "folder_missing" ? onChooseDestination : onOpenPrivacySettings
               }

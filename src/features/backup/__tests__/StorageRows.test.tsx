@@ -49,6 +49,40 @@ describe("StorageRows", () => {
     expect(screen.getByRole("button", { name: "백업 폴더 변경" })).toBeEnabled();
   });
 
+  it("promises to go on when a backup already waits for a recorder", () => {
+    renderRows(
+      withStorage(
+        { status: "volume_missing", volume_name: "Archive", free_bytes: null },
+        {
+          settings: { ...complete.settings, automatic_backup: false },
+          phase: "detecting",
+          message_code: "waiting_for_device",
+        },
+      ),
+    );
+    expect(screen.getByText("Archive 디스크를 연결하면 이어서 백업합니다")).toBeInTheDocument();
+  });
+
+  it("keeps the keyboard focus while the folder is chosen, and chooses once", () => {
+    const onChoose = vi.fn();
+    const element = (pending: boolean) => (
+      <StorageRows
+        snapshot={complete}
+        pending={pending}
+        onChoose={onChoose}
+        onOpenPrivacySettings={vi.fn()}
+      />
+    );
+    const { rerender } = render(element(false));
+    const choose = screen.getByRole("button", { name: "백업 폴더 변경" });
+    choose.focus();
+    rerender(element(true));
+    expect(choose).toHaveFocus();
+    expect(choose).toBeEnabled();
+    fireEvent.click(choose);
+    expect(onChoose).not.toHaveBeenCalled();
+  });
+
   it("offers to pick a missing folder again", () => {
     const { actions } = renderRows(withStorage({ status: "folder_missing", free_bytes: null }));
     expect(screen.getByText("백업 폴더를 찾을 수 없습니다")).toBeInTheDocument();
