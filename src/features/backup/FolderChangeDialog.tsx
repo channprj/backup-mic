@@ -13,7 +13,7 @@ import {
 import { Field, FieldContent, FieldDescription, FieldLabel, FieldTitle } from "@/components/ui/field";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { Spinner } from "@/components/ui/spinner";
-import type { AppSnapshot, FolderChange, FolderChangeAnswer } from "./contracts";
+import type { AppSnapshot, FolderChange, FolderChangeAnswer, Storage } from "./contracts";
 import { FailureAlert } from "./FailureAlert";
 import { formatBytes, type ActionError } from "./format";
 
@@ -38,9 +38,17 @@ export function FolderChangeDialog({
   // The dialog fades out after the question is settled, and it keeps its text while it does.
   const [shown, setShown] = useState(snapshot);
   if (open && snapshot !== shown) setShown(snapshot);
+  // What failed before the question was asked is about something else.
+  const [answered, setAnswered] = useState(false);
+  if (!open && answered) setAnswered(false);
+
+  function cancel() {
+    setAnswered(true);
+    onCancel();
+  }
 
   return (
-    <AlertDialog open={open} onOpenChange={(next) => !next && !busy && onCancel()}>
+    <AlertDialog open={open} onOpenChange={(next) => !next && !busy && cancel()}>
       <AlertDialogContent className="max-h-[calc(100dvh-2rem)] overflow-y-auto">
         {shown.folder_change ? (
           // Another folder is another question, so its answer starts over.
@@ -48,10 +56,13 @@ export function FolderChangeDialog({
             key={shown.folder_change.destination_display}
             change={shown.folder_change}
             open={open}
-            currentAvailable={shown.storage?.status === "available"}
+            currentStatus={shown.storage?.status}
             busy={busy}
-            failure={failure}
-            onConfirm={onConfirm}
+            failure={answered ? failure : null}
+            onConfirm={(answer) => {
+              setAnswered(true);
+              return onConfirm(answer);
+            }}
           />
         ) : null}
       </AlertDialogContent>
@@ -62,14 +73,14 @@ export function FolderChangeDialog({
 function FolderChangeForm({
   change,
   open,
-  currentAvailable,
+  currentStatus,
   busy,
   failure,
   onConfirm,
 }: Pick<FolderChangeDialogProps, "busy" | "failure" | "onConfirm"> & {
   change: FolderChange;
   open: boolean;
-  currentAvailable: boolean;
+  currentStatus: Storage["status"] | undefined;
 }) {
   const id = useId();
   const [answer, setAnswer] = useState<FolderChangeAnswer>("new_only");
@@ -82,13 +93,20 @@ function FolderChangeForm({
   }
 
   const choices: Array<{ value: FolderChangeAnswer; label: string; detail: string }> = [
-    {
-      value: "new_only",
-      label: "새 녹음부터 여기에",
-      detail: currentAvailable
-        ? "기존 녹음은 지금 폴더에 그대로 둡니다."
-        : "기존 녹음은 이전 폴더에 있는 것으로 기억합니다.",
-    },
+    currentStatus === "folder_missing"
+      ? {
+          value: "new_only",
+          label: "이 폴더에 새로 백업",
+          detail: "이전 폴더가 없으므로 녹음기에 남은 녹음은 여기에 다시 백업합니다.",
+        }
+      : {
+          value: "new_only",
+          label: "새 녹음부터 여기에",
+          detail:
+            currentStatus === "available"
+              ? "기존 녹음은 지금 폴더에 그대로 둡니다."
+              : "기존 녹음은 이전 폴더에 있는 것으로 기억합니다.",
+        },
     {
       value: "check_again",
       label: "이미 옮겼어요",

@@ -66,6 +66,38 @@ describe("FolderChangeDialog", () => {
     );
   });
 
+  it("says that recordings are backed up again when their folder no longer exists", () => {
+    const { onConfirm } = renderDialog({
+      ...asking(),
+      storage: { ...complete.storage!, status: "folder_missing", free_bytes: null },
+    });
+    const again = screen.getByRole("radio", { name: "이 폴더에 새로 백업" });
+    expect(again).toBeChecked();
+    expect(again).toHaveAccessibleDescription(
+      "이전 폴더가 없으므로 녹음기에 남은 녹음은 여기에 다시 백업합니다.",
+    );
+    confirm();
+    expect(onConfirm).toHaveBeenCalledExactlyOnceWith("new_only");
+  });
+
+  it("shows only what failed about its own answer", async () => {
+    const failure = {
+      title: "설정을 저장하지 못했습니다",
+      detail: "다시 시도해 주세요.",
+      messageCode: "setting_save_failed",
+    };
+    const { onConfirm, update } = renderDialog(complete);
+    onConfirm.mockResolvedValue(false);
+    update(asking(), { failure });
+    expect(screen.queryByText(failure.title)).not.toBeInTheDocument();
+    confirm();
+    expect(await screen.findByText(failure.title)).toBeInTheDocument();
+
+    update(complete);
+    update(asking(), { failure });
+    expect(screen.queryByText(failure.title), "another question").not.toBeInTheDocument();
+  });
+
   it("stays open after another check and says how many are still missing", async () => {
     const { onConfirm, update } = renderDialog();
     fireEvent.click(checkAgain());
