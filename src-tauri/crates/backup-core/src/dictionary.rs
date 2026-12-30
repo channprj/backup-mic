@@ -1,7 +1,7 @@
 //! The transcription dictionary: canonical spellings and the aliases that should become them.
 //!
 //! It follows WakeNote's shared Dictionary so the two apps treat the same entries the same way.
-//! Canonical terms reach whisper.cpp as a prompt hint, and after transcription every alias is
+//! Canonical terms reach the model as a hint, and after transcription every alias is
 //! replaced by its canonical term deterministically — ASCII aliases case-insensitively at
 //! alphanumeric boundaries, other aliases exactly. Nothing is fuzzy-matched.
 
@@ -107,9 +107,10 @@ pub fn validate_dictionary(entries: &[DictionaryEntry]) -> Result<(), CoreError>
     }
 }
 
-/// The dictionary compiled for one transcription: the prompt hint and the alias replacements.
+/// The dictionary compiled for one transcription: the hints and the alias replacements.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DictionaryContext {
+    terms: Vec<String>,
     prompt: Option<String>,
     replacements: Vec<(String, String)>,
 }
@@ -154,9 +155,18 @@ impl DictionaryContext {
             .collect::<Vec<_>>();
         replacements.sort_by_key(|(alias, _)| Reverse(alias.chars().count()));
         Self {
+            terms: active
+                .iter()
+                .map(|entry| entry.term.trim().to_owned())
+                .collect(),
             prompt: (!prompt.is_empty()).then_some(prompt),
             replacements,
         }
+    }
+
+    /// Every active canonical term.
+    pub fn terms(&self) -> &[String] {
+        &self.terms
     }
 
     /// Canonical terms joined for whisper.cpp's initial prompt, if any are active.
@@ -276,6 +286,7 @@ mod tests {
             ],
         );
         assert_eq!(context.prompt(), Some("WakeNote, DJI"));
+        assert_eq!(context.terms(), ["WakeNote", &long, "DJI"]);
         assert_eq!(
             DictionaryContext::compile(false, &[entry("WakeNote", &[])]).prompt(),
             None

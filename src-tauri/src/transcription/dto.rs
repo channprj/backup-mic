@@ -7,7 +7,10 @@
 use backup_core::{
     dictionary::DictionaryEntry,
     error::PublicError,
-    transcription::{TranscriptFormats, TranslationSettings, WhisperOptions},
+    transcription::{
+        SERVER_HOST, SERVER_MODEL, SERVER_MODEL_LABEL, TranscriptFormats, TranslationSettings,
+        WhisperOptions,
+    },
 };
 use serde::{Deserialize, Serialize};
 
@@ -21,6 +24,7 @@ pub struct TranscriptionSnapshotDto {
     pub models_directory_display: String,
     pub models_directory_is_default: bool,
     pub selected_model: SelectedModelDto,
+    pub server_model: ServerModelDto,
     pub models: Vec<WhisperModelDto>,
     pub download: Option<ModelDownloadDto>,
     pub formats: TranscriptFormats,
@@ -38,6 +42,10 @@ pub enum TranscriptionPhaseDto {
     Idle,
     /// Recordings are waiting, but the selected model is not downloaded or not readable.
     WaitingForModel,
+    /// Recordings are waiting, but there is no API key or the server refused it.
+    WaitingForKey,
+    /// The server cannot be reached or keeps failing; the queue tries again on its own.
+    WaitingForServer,
     /// A backup is running; the queue resumes when it finishes.
     WaitingForBackup,
     Transcribing,
@@ -73,6 +81,7 @@ impl Default for TranscriptionJobDto {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelSourceDto {
+    Server,
     Catalog,
     Custom,
 }
@@ -81,11 +90,41 @@ pub enum ModelSourceDto {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SelectedModelDto {
     pub source: ModelSourceDto,
-    /// The catalog id; absent for a picked file.
+    /// The server's or the catalog's id; absent for a picked file.
     pub id: Option<String>,
     pub label: String,
-    pub file_display: String,
+    /// Absent for the model on the server.
+    pub file_display: Option<String>,
     pub ready: bool,
+}
+
+/// Whether there is an API key to use. The key itself never reaches the window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServerKeyDto {
+    Missing,
+    Saved,
+    /// Saved, but the server refused it.
+    Rejected,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ServerModelDto {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub host: &'static str,
+    pub key: ServerKeyDto,
+}
+
+impl ServerModelDto {
+    pub const fn new(key: ServerKeyDto) -> Self {
+        Self {
+            id: SERVER_MODEL,
+            label: SERVER_MODEL_LABEL,
+            host: SERVER_HOST,
+            key,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

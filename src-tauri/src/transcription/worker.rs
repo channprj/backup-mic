@@ -10,20 +10,22 @@ use std::{
         Arc, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use backup_core::{
     audit_log::{AuditLevel, AuditValue},
     dictionary::DictionaryContext,
     error::CoreError,
-    transcription::{ModelChoice, TranscriptionSettings, whisper_model},
+    transcription::{
+        ModelChoice, SERVER_MODEL, SERVER_MODEL_LABEL, TranscriptionSettings, whisper_model,
+    },
 };
 use tauri::AppHandle;
 
 use super::{
-    TranscriptionService,
-    dto::TranscriptionPhaseDto,
+    Hold, STOP_TIMEOUT, TranscriptionService,
+    dto::{ServerKeyDto, TranscriptionPhaseDto},
     engine::{EngineError, TranscriptionEngine},
     helper::HelperEngine,
     public_error,
@@ -37,6 +39,10 @@ use crate::clock;
 
 /// How long the queue sleeps before checking again on its own, in case a wake was missed.
 const RECHECK_INTERVAL: Duration = Duration::from_secs(10 * 60);
+/// How long a recording the server failed on waits for its next try. The wait doubles with every
+/// failure up to [`LONGEST_HOLD`].
+const HOLD: Duration = Duration::from_secs(5 * 60);
+const LONGEST_HOLD: Duration = Duration::from_secs(60 * 60);
 /// How often a waiting queue checks whether the backup it is waiting for has finished.
 const BACKUP_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -96,7 +102,14 @@ impl TranscriptionService {
 
     /// Clears this session's failures and runs the queue now.
     pub fn request_run(&self) {
-        self.inner.skipped.lock().clear();
+        self.forget_failures();
+        {
+            // Asked for by the user, so a key that was refused or could not be read counts again.
+            let mut key = self.inner.server_key.lock();
+            if *key != Some(ServerKeyDto::Saved) {
+                *key = None;
+            }
+        }
         self.inner.runtime.lock().error = None;
         self.wake();
     }
@@ -115,10 +128,18 @@ impl TranscriptionService {
         self.cancel_job();
         self.cancel_download();
         self.wake();
+        // What the queue runs is a process of its own, and would go on without the app.
+        drop(self.inner.at_work.try_lock_for(STOP_TIMEOUT));
     }
 
-    fn run_pass(&self, app: &AppHandle, engine: &mut dyn TranscriptionEngine) {
+    fn run_pass(&self, app: &AppHandle, helper: &mut dyn TranscriptionEngine) {
+        let mut server_checked = false;
         loop {
+            let at_work = self.inner.at_work.lock();
+            // In place before the settings are read: whoever changes them cancels afterwards, so a
+            // recording that must not be sent any more is stopped even while the server is asked.
+            let cancel = Arc::new(AtomicBool::new(false));
+            self.inner.runtime.lock().job_cancel = cancel.clone();
             if self.inner.shutting_down.load(Ordering::SeqCst) {
                 return;
             }
@@ -129,7 +150,8 @@ impl TranscriptionService {
             }
             if self.inner.state.operation_is_active() {
                 self.set_phase(app, TranscriptionPhaseDto::WaitingForBackup, 0);
-                engine.unload();
+                helper.unload();
+                drop(at_work);
                 if !self.wait_for_backup() {
                     return;
                 }
@@ -150,25 +172,108 @@ impl TranscriptionService {
                 }
             };
             let queued = candidates.len() as u64;
-            let Some(candidate) = candidates.into_iter().next() else {
+            if queued == 0 {
                 self.set_phase(app, TranscriptionPhaseDto::Idle, 0);
                 return;
-            };
+            }
+            let on_server = settings.model == ModelChoice::Server;
             if !self.selected_model_ready() {
-                self.set_phase(app, TranscriptionPhaseDto::WaitingForModel, queued);
+                let phase = if on_server {
+                    TranscriptionPhaseDto::WaitingForKey
+                } else {
+                    TranscriptionPhaseDto::WaitingForModel
+                };
+                self.set_phase(app, phase, queued);
                 return;
             }
-            let output_root = self.output_directory();
-            if fs::create_dir_all(&output_root).is_err() {
+            let closed = *self.inner.server_closed_until.lock();
+            let candidate = if on_server && closed.is_some_and(|until| SystemTime::now() < until) {
+                None
+            } else {
+                self.next_unheld(candidates)
+            };
+            let Some(candidate) = candidate else {
+                self.set_phase(app, TranscriptionPhaseDto::WaitingForServer, queued);
+                return;
+            };
+            if fs::create_dir_all(self.output_directory()).is_err() {
                 self.fail_pass(app, "transcription_output_failed");
                 return;
             }
-            let stop =
-                self.transcribe_next(app, &settings, &candidate, queued, &output_root, engine);
+            let stop = if on_server {
+                // Read for every recording, so a replaced key is used from the next one on.
+                let Some(key) = self.read_server_key() else {
+                    self.set_phase(app, TranscriptionPhaseDto::WaitingForKey, queued);
+                    return;
+                };
+                helper.unload();
+                let mut server = self.inner.server.engine(key.clone());
+                if !server_checked {
+                    match server.check(&cancel) {
+                        Ok(()) => server_checked = true,
+                        Err(EngineError::Cancelled) => continue,
+                        Err(error) => {
+                            if error == EngineError::KeyRejected {
+                                self.reject_server_key(&key);
+                            }
+                            let phase = self.wait_out(error);
+                            if self.inner.runtime.lock().job.phase != phase {
+                                self.audit(
+                                    AuditLevel::Warning,
+                                    "transcription.server_unavailable",
+                                    &[("reason", AuditValue::Text(error.message_code()))],
+                                );
+                            }
+                            self.set_phase(app, phase, queued);
+                            return;
+                        }
+                    }
+                }
+                self.transcribe_next(app, &settings, &candidate, queued, &mut server, Some(&key))
+            } else {
+                self.transcribe_next(app, &settings, &candidate, queued, helper, None)
+            };
             if stop {
                 return;
             }
         }
+    }
+
+    /// The first recording that is not waiting for another try. One the server already failed on
+    /// comes after those it has not, so it cannot keep the others back.
+    fn next_unheld(&self, candidates: Vec<Candidate>) -> Option<Candidate> {
+        let now = SystemTime::now();
+        let held = self.inner.held.lock();
+        let hold = |candidate: &Candidate| held.get(&candidate.recording_id);
+        candidates
+            .into_iter()
+            .filter(|candidate| hold(candidate).is_none_or(|hold| hold.until <= now))
+            .min_by_key(|candidate| hold(candidate).map_or(0, |hold| hold.failures))
+    }
+
+    /// What the queue waits for after the server turned it away.
+    fn wait_out(&self, error: EngineError) -> TranscriptionPhaseDto {
+        match error {
+            EngineError::KeyRejected => TranscriptionPhaseDto::WaitingForKey,
+            EngineError::ServerLimitReached(wait) => {
+                *self.inner.server_closed_until.lock() = Some(SystemTime::now() + wait);
+                TranscriptionPhaseDto::WaitingForServer
+            }
+            _ => TranscriptionPhaseDto::WaitingForServer,
+        }
+    }
+
+    fn hold(&self, recording_id: &str) {
+        let mut held = self.inner.held.lock();
+        let failures = held.get(recording_id).map_or(0, |hold| hold.failures);
+        let wait = HOLD.saturating_mul(1 << failures.min(16)).min(LONGEST_HOLD);
+        held.insert(
+            recording_id.to_owned(),
+            Hold {
+                failures: failures + 1,
+                until: SystemTime::now() + wait,
+            },
+        );
     }
 
     /// Waits for the running backup to release its slot. Returns false when the app quits
@@ -215,22 +320,22 @@ impl TranscriptionService {
         settings: &TranscriptionSettings,
         candidate: &Candidate,
         queued: u64,
-        output_root: &std::path::Path,
         engine: &mut dyn TranscriptionEngine,
+        server_key: Option<&str>,
     ) -> bool {
-        let cancel = Arc::new(AtomicBool::new(false));
         let item = candidate.display_name();
-        {
+        let cancel = {
             let mut runtime = self.inner.runtime.lock();
-            runtime.job_cancel = cancel.clone();
             runtime.job.phase = TranscriptionPhaseDto::Transcribing;
             runtime.job.current_item = Some(item.clone());
             runtime.job.percent = 0;
             runtime.job.queued_count = queued;
-        }
+            runtime.job_cancel.clone()
+        };
         self.publish(app);
 
         let (model_audit, model_label) = match &settings.model {
+            ModelChoice::Server => (SERVER_MODEL, SERVER_MODEL_LABEL.to_owned()),
             ModelChoice::Catalog { id } => whisper_model(id)
                 .map_or(("custom", id.clone()), |model| {
                     (model.id, model.label.to_owned())
@@ -255,8 +360,8 @@ impl TranscriptionService {
         let result = transcribe_one(
             candidate,
             &Job {
-                output_root,
-                model_path: &self.selected_model_path(),
+                output_root: &self.output_directory(),
+                model_path: self.selected_model_path().as_deref(),
                 model_label: &model_label,
                 options: &settings.whisper,
                 dictionary: &dictionary,
@@ -269,6 +374,9 @@ impl TranscriptionService {
             engine,
             progress,
         );
+        if let (Err(EngineError::KeyRejected), Some(key)) = (&result, server_key) {
+            self.reject_server_key(key);
+        }
         let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         self.finish_item(app, candidate, &item, model_audit, elapsed, result)
     }
@@ -296,8 +404,10 @@ impl TranscriptionService {
         result: Result<Finished, EngineError>,
     ) -> bool {
         let item_field = crate::app_state::loggable_label(item);
+        let mut phase = TranscriptionPhaseDto::Idle;
         let stop = match result {
             Ok(finished) => {
+                self.inner.held.lock().remove(&candidate.recording_id);
                 {
                     let mut runtime = self.inner.runtime.lock();
                     runtime.job.completed_count = runtime.job.completed_count.saturating_add(1);
@@ -336,10 +446,31 @@ impl TranscriptionService {
                 );
                 true
             }
+            Err(
+                error @ (EngineError::KeyRejected
+                | EngineError::ServerUnavailable
+                | EngineError::ServerLimitReached(_)),
+            ) => {
+                // Not the recording's fault: it stays in the queue, and the phase says what for.
+                if error != EngineError::KeyRejected {
+                    self.hold(&candidate.recording_id);
+                }
+                phase = self.wait_out(error);
+                self.audit(
+                    AuditLevel::Warning,
+                    "transcription.postponed",
+                    &[
+                        ("item", AuditValue::Text(item_field)),
+                        ("model", AuditValue::Text(model)),
+                        ("reason", AuditValue::Text(error.message_code())),
+                    ],
+                );
+                true
+            }
             Err(error) => {
                 // A missing model fails every recording the same way, so it is not held against
                 // this one. An unreachable Ollama would too, but the transcript was already
-                // written and re-running whisper just to fail again is the expensive part, so
+                // written and transcribing again just to fail again is the expensive part, so
                 // the recording is skipped and the pass stops.
                 let model_problem = error == EngineError::ModelUnavailable;
                 let stop = model_problem || error == EngineError::TranslationUnavailable;
@@ -376,7 +507,7 @@ impl TranscriptionService {
             runtime.job.current_item = None;
             runtime.job.percent = 0;
             if stop {
-                runtime.job.phase = TranscriptionPhaseDto::Idle;
+                runtime.job.phase = phase;
             }
         }
         self.publish(app);
@@ -386,7 +517,10 @@ impl TranscriptionService {
     fn set_phase(&self, app: &AppHandle, phase: TranscriptionPhaseDto, queued: u64) {
         let changed = {
             let mut runtime = self.inner.runtime.lock();
-            let changed = runtime.job.phase != phase || runtime.job.queued_count != queued;
+            // The key's state is not part of the job, and may be the only thing that changed.
+            let changed = runtime.job.phase != phase
+                || runtime.job.queued_count != queued
+                || phase == TranscriptionPhaseDto::WaitingForKey;
             runtime.job.phase = phase;
             runtime.job.queued_count = queued;
             runtime.job.current_item = None;
@@ -406,5 +540,75 @@ impl TranscriptionService {
         self.inner.runtime.lock().error = Some(public);
         self.set_phase(app, TranscriptionPhaseDto::Idle, 0);
         self.publish(app);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transcription::tests::service;
+
+    fn candidate(id: &str) -> Candidate {
+        Candidate {
+            recording_id: id.to_owned(),
+            relative_path: format!("{id}.WAV").into(),
+            audio_path: format!("{id}.WAV").into(),
+            missing: Vec::new(),
+            missing_translations: Vec::new(),
+            source: String::new(),
+            name_start: None,
+            modified_at: None,
+        }
+    }
+
+    #[test]
+    fn a_recording_the_server_failed_on_lets_the_others_go_first() {
+        let (service, _root) = service();
+        let next = || {
+            let queue = ["old", "middle", "new"].map(candidate);
+            service
+                .next_unheld(queue.into())
+                .map(|candidate| candidate.recording_id)
+        };
+        let wait_is_over = |id: &str| {
+            service.inner.held.lock().get_mut(id).unwrap().until = SystemTime::now();
+        };
+        assert_eq!(next().as_deref(), Some("old"));
+        service.hold("old");
+        assert_eq!(next().as_deref(), Some("middle"));
+        wait_is_over("old");
+        assert_eq!(next().as_deref(), Some("middle"), "it has not failed yet");
+        service.hold("middle");
+        service.hold("new");
+        assert_eq!(next().as_deref(), Some("old"));
+        service.hold("old");
+        assert_eq!(next(), None);
+
+        for _ in 0..40 {
+            service.hold("old");
+        }
+        let wait = service.inner.held.lock()["old"].until;
+        assert!(wait <= SystemTime::now() + LONGEST_HOLD);
+        service.request_run();
+        assert_eq!(next().as_deref(), Some("old"));
+    }
+
+    #[test]
+    fn a_used_up_day_closes_the_server_until_it_is_over_or_the_user_asks() {
+        let (service, _root) = service();
+        let closed = || *service.inner.server_closed_until.lock();
+        assert_eq!(
+            service.wait_out(EngineError::ServerUnavailable),
+            TranscriptionPhaseDto::WaitingForServer
+        );
+        assert_eq!(closed(), None);
+        let hour = Duration::from_secs(60 * 60);
+        assert_eq!(
+            service.wait_out(EngineError::ServerLimitReached(hour)),
+            TranscriptionPhaseDto::WaitingForServer
+        );
+        assert!(closed().unwrap() > SystemTime::now() + hour / 2);
+        service.request_run();
+        assert_eq!(closed(), None);
     }
 }

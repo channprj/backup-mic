@@ -1,24 +1,26 @@
-//! Turning decoded audio into timed text with whisper.cpp, a few minutes at a time.
+//! What every transcription engine shares, and the one that runs whisper.cpp.
 //!
 //! The queue only sees [`TranscriptionEngine`], so it can be tested without Apple's audio tools
-//! or a multi-gigabyte model.
+//! or a multi-gigabyte model. Both engines take a recording a few minutes at a time.
 
 use std::{
     fs::File,
     io::{self, BufReader, Read, Seek as _, SeekFrom},
     path::{Path, PathBuf},
-    sync::atomic::AtomicBool,
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 
 use backup_core::{
+    dictionary::DictionaryContext,
     error::CoreError,
     transcription::{AUTO_LANGUAGE, SamplingStrategy, WhisperOptions},
 };
 use serde::{Deserialize, Serialize};
+use tempfile::TempDir;
 use whisper_rs::{FullParams, WhisperContext, WhisperContextParameters};
 
-use crate::platform::macos::audio::TRANSCRIPTION_SAMPLE_RATE_HZ;
+use crate::platform::macos::audio::{TRANSCRIPTION_SAMPLE_RATE_HZ, decode_for_transcription};
 
 const SAMPLE_RATE: usize = TRANSCRIPTION_SAMPLE_RATE_HZ as usize;
 /// How much audio is in memory at once, however long the recording is.
@@ -42,7 +44,8 @@ pub struct Segment {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Transcript {
-    /// The language whisper.cpp transcribed in, detected or as configured.
+    /// The language transcribed in, detected or as configured. The server does not say which one
+    /// it detected.
     pub language: Option<String>,
     pub segments: Vec<Segment>,
 }
@@ -55,6 +58,12 @@ pub enum EngineError {
     ModelUnavailable,
     DecodeFailed,
     TranscriptionFailed,
+    /// The server refused the API key, which no recording can help.
+    KeyRejected,
+    /// The server could not be reached or kept failing. The recording may be fine.
+    ServerUnavailable,
+    /// The server takes nothing for this long, whichever recording it is.
+    ServerLimitReached(Duration),
     OutputFailed,
     /// Ollama could not be reached; the transcript itself was still written.
     TranslationUnavailable,
@@ -69,6 +78,9 @@ impl EngineError {
             Self::ModelUnavailable => "whisper_model_unavailable",
             Self::DecodeFailed => "transcription_decode_failed",
             Self::TranscriptionFailed => "transcription_failed",
+            Self::KeyRejected => "server_key_rejected",
+            Self::ServerUnavailable => "transcription_server_unavailable",
+            Self::ServerLimitReached(_) => "transcription_server_limit_reached",
             Self::OutputFailed => "transcription_output_failed",
             Self::TranslationUnavailable => "translation_unavailable",
             Self::TranslationFailed => "translation_failed",
@@ -80,14 +92,14 @@ impl EngineError {
 pub trait TranscriptionEngine: Send {
     /// Returns the transcript and the recording's exact decoded length in milliseconds.
     ///
-    /// `prompt` is the dictionary's hint, `progress` receives the percentage done, and setting
-    /// `cancel` stops the run.
+    /// `model_path` is the model's file, for an engine that loads one. `progress` receives the
+    /// percentage done, and setting `cancel` stops the run.
     fn transcribe(
         &mut self,
         audio_path: &Path,
-        model_path: &Path,
+        model_path: Option<&Path>,
         options: &WhisperOptions,
-        prompt: Option<&str>,
+        dictionary: &DictionaryContext,
         cancel: &AtomicBool,
         progress: Box<dyn FnMut(i32) + Send>,
     ) -> Result<(Transcript, u64), EngineError>;
@@ -96,11 +108,28 @@ pub trait TranscriptionEngine: Send {
     fn unload(&mut self);
 }
 
+/// Decodes a recording into a folder of its own, which goes when it is dropped.
+pub(super) fn decode(
+    audio_path: &Path,
+    cancel: &AtomicBool,
+) -> Result<(TempDir, PathBuf, PcmWav), EngineError> {
+    let directory = tempfile::tempdir().map_err(|_| EngineError::DecodeFailed)?;
+    let path = directory.path().join("transcription.wav");
+    decode_for_transcription(audio_path, &path, &|| cancel.load(Ordering::SeqCst)).map_err(
+        |error| match error {
+            CoreError::Cancelled => EngineError::Cancelled,
+            _ => EngineError::DecodeFailed,
+        },
+    )?;
+    let wav = PcmWav::open(&path).map_err(|_| EngineError::DecodeFailed)?;
+    Ok((directory, path, wav))
+}
+
 /// An open 16 kHz mono 16-bit PCM WAV, read one chunk at a time.
 pub struct PcmWav {
     file: File,
     data_start: u64,
-    samples: usize,
+    pub(super) samples: usize,
 }
 
 impl PcmWav {
@@ -164,8 +193,8 @@ impl PcmWav {
 
     /// The `[-1, 1)` samples from `start` to a pause about [`CHUNK_SAMPLES`] later, so no word
     /// is split between two chunks. What would be left over as a short last chunk is included
-    /// instead: whisper.cpp guesses badly without context.
-    fn chunk_at(&mut self, start: usize) -> io::Result<Vec<f32>> {
+    /// instead: a model guesses badly without context.
+    pub(super) fn chunk_at(&mut self, start: usize) -> io::Result<Vec<f32>> {
         let remaining = self.samples.saturating_sub(start);
         let last = remaining <= CHUNK_SAMPLES + CUT_RANGE_SAMPLES;
         let count = if last { remaining } else { CHUNK_SAMPLES };
@@ -200,7 +229,7 @@ fn quietest_cut(samples: &[f32]) -> usize {
         })
 }
 
-const fn samples_to_ms(samples: usize) -> u64 {
+pub(super) const fn samples_to_ms(samples: usize) -> u64 {
     samples as u64 * 1_000 / SAMPLE_RATE as u64
 }
 
@@ -382,7 +411,7 @@ fn full_parameters<'a>(
 }
 
 /// How much of `total` is done when `percent` of the `length` samples from `start` are.
-fn overall_percent(start: usize, length: usize, total: usize, percent: i32) -> i32 {
+pub(super) fn overall_percent(start: usize, length: usize, total: usize, percent: i32) -> i32 {
     let within = length * usize::try_from(percent.clamp(0, 100)).unwrap_or(0) / 100;
     i32::try_from((start + within) * 100 / total.max(1)).unwrap_or(100)
 }

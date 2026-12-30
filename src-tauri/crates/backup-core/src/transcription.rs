@@ -1,8 +1,10 @@
-//! Transcribing backed-up recordings with whisper.cpp: the model catalog and the settings.
+//! Transcribing backed-up recordings, on a server or with whisper.cpp: the models and the
+//! settings.
 //!
 //! This module only decides what is allowed — which models exist, which bytes each one must be,
-//! and which option values are in range. Downloading, decoding, and running a model are adapter
-//! work in the Tauri crate, so nothing here touches the network, the GPU, or the file system.
+//! and which option values are in range. Downloading, sending, decoding, and running a model are
+//! adapter work in the Tauri crate, so nothing here touches the network, the GPU, or the file
+//! system.
 
 use std::path::{Component, Path, PathBuf};
 
@@ -17,8 +19,17 @@ use crate::error::CoreError;
 /// write keeps a half-saved combination from ever being read back.
 pub const TRANSCRIPTION_SETTING: &str = "transcription";
 
-/// The model a fresh install transcribes with.
-pub const DEFAULT_WHISPER_MODEL: &str = "medium";
+/// The model on the transcription server, under the name its API takes.
+pub const SERVER_MODEL: &str = "cohere-transcribe-2";
+pub const SERVER_MODEL_LABEL: &str = "Cohere Transcribe 2";
+
+/// The transcription server. Recordings go there while [`ModelChoice::Server`] is chosen.
+pub const SERVER_HOST: &str = "transcribe.chann.dev";
+
+/// The languages the server model can be told to expect. It detects any other one itself.
+pub const SERVER_LANGUAGES: [&str; 14] = [
+    "ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh",
+];
 
 /// The Hugging Face revision every catalog download is pinned to.
 ///
@@ -224,22 +235,17 @@ pub fn whisper_model(id: &str) -> Option<&'static WhisperModel> {
     WHISPER_MODELS.iter().find(|model| model.id == id)
 }
 
-/// Which model file transcription loads.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Which model transcribes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ModelChoice {
+    /// [`SERVER_MODEL`] on [`SERVER_HOST`]: recordings leave this Mac.
+    #[default]
+    Server,
     /// A catalog model, loaded from the models directory under its published file name.
     Catalog { id: String },
     /// A ggml file the user picked themselves; its bytes are not checked against the catalog.
     Custom { path: PathBuf },
-}
-
-impl Default for ModelChoice {
-    fn default() -> Self {
-        Self::Catalog {
-            id: DEFAULT_WHISPER_MODEL.to_owned(),
-        }
-    }
 }
 
 /// One transcript file type written next to each other for the same recording.
@@ -506,6 +512,7 @@ impl TranscriptionSettings {
             .chain(self.models_directory.iter())
             .all(|path| is_safe_absolute_path(path));
         let model_valid = match &self.model {
+            ModelChoice::Server => true,
             ModelChoice::Catalog { id } => whisper_model(id).is_some(),
             ModelChoice::Custom { path } => is_safe_absolute_path(path),
         };
@@ -554,15 +561,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_default_model_is_whisper_medium_and_in_the_catalog() {
+    fn a_fresh_install_transcribes_on_the_server_once_it_is_switched_on() {
         let settings = TranscriptionSettings::default();
-        assert_eq!(
-            settings.model,
-            ModelChoice::Catalog {
-                id: "medium".to_owned()
-            }
-        );
-        assert!(whisper_model(DEFAULT_WHISPER_MODEL).is_some());
+        assert_eq!(settings.model, ModelChoice::Server);
         assert!(!settings.enabled, "transcription is opt-in");
         assert!(settings.validate().is_ok());
     }
@@ -616,6 +617,28 @@ mod tests {
             TranscriptionSettings::decode(Some(&encoded)).unwrap(),
             settings
         );
+    }
+
+    /// The names in stored rows are fixed: a row that names a Whisper model must keep its
+    /// recordings on this Mac.
+    #[test]
+    fn stored_model_choices_keep_their_names() {
+        for (stored, model) in [
+            (r#"{"kind":"server"}"#, ModelChoice::Server),
+            (
+                r#"{"kind":"catalog","id":"medium"}"#,
+                ModelChoice::Catalog {
+                    id: "medium".to_owned(),
+                },
+            ),
+        ] {
+            let row = format!(r#"{{"model":{stored}}}"#);
+            assert_eq!(
+                TranscriptionSettings::decode(Some(&row)).unwrap().model,
+                model
+            );
+            assert_eq!(serde_json::to_string(&model).unwrap(), stored);
+        }
     }
 
     /// Unknown keys are ignored so a row written by a newer build still reads after a downgrade;

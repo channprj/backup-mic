@@ -2,3 +2,9 @@ title = "backup-mic repository checks"
 
 [extend]
 useDefault = true
+
+[[rules]]
+id = "transcription-server-key"
+description = "API key of the transcription server"
+regex = '''sk-chann-transcribe-[A-Za-z0-9_-]{43}'''
+keywords = ["sk-chann-transcribe-"]

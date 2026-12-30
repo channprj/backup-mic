@@ -21,15 +21,19 @@ use super::{
     },
     models::validate_custom_model,
     public_error,
+    server::KeyError,
 };
 use crate::clock;
 
-pub const REGISTERED_COMMANDS: [&str; 14] = [
+pub const REGISTERED_COMMANDS: [&str; 17] = [
     "get_transcription_snapshot",
     "set_transcription_enabled",
     "save_transcription_options",
     "save_transcription_dictionary",
     "save_translation_settings",
+    "select_server_model",
+    "save_server_key",
+    "delete_server_key",
     "select_whisper_model",
     "choose_custom_whisper_model",
     "choose_transcription_folder",
@@ -155,6 +159,42 @@ pub async fn save_translation_settings(
             Ok(())
         },
     )
+    .await
+}
+
+#[tauri::command]
+pub async fn select_server_model(
+    app: AppHandle,
+    service: State<'_, TranscriptionService>,
+) -> CommandResult {
+    save(&app, service.inner(), "select_server_model", |settings| {
+        settings.model = ModelChoice::Server;
+        Ok(())
+    })
+    .await
+}
+
+/// Keeps the server's API key in the Keychain. The window sends it once and never gets it back.
+#[tauri::command]
+pub async fn save_server_key(
+    app: AppHandle,
+    service: State<'_, TranscriptionService>,
+    key: String,
+) -> CommandResult {
+    change_key(&app, service.inner(), "save_server_key", move |service| {
+        service.save_server_key(&key)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn delete_server_key(
+    app: AppHandle,
+    service: State<'_, TranscriptionService>,
+) -> CommandResult {
+    change_key(&app, service.inner(), "delete_server_key", |service| {
+        service.delete_server_key()
+    })
     .await
 }
 
@@ -398,6 +438,21 @@ async fn save(
             )
         })?
         .map_err(|error| refused(service, operation, "setting_persistence", error))?;
+    Ok(service.publish(app))
+}
+
+/// Changes the API key in a blocking task and publishes the result.
+async fn change_key(
+    app: &AppHandle,
+    service: &TranscriptionService,
+    operation: &'static str,
+    change: impl FnOnce(&TranscriptionService) -> Result<(), KeyError> + Send + 'static,
+) -> CommandResult {
+    let worker = service.clone();
+    tauri::async_runtime::spawn_blocking(move || change(&worker))
+        .await
+        .unwrap_or(Err(KeyError::Storage))
+        .map_err(|error| adapter(service, operation, "server_key", error.message_code()))?;
     Ok(service.publish(app))
 }
 

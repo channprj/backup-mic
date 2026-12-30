@@ -86,8 +86,8 @@ fn transcription_fixture_is_exactly_what_rust_sends() {
         transcription::{TranscriptFormats, TranslationSettings, WHISPER_MODELS, WhisperOptions},
     };
     use backup_mic_lib::transcription::dto::{
-        ModelDownloadDto, ModelSourceDto, SelectedModelDto, TranscriptionJobDto,
-        TranscriptionPhaseDto, TranscriptionSnapshotDto, WhisperModelDto,
+        ModelDownloadDto, ModelSourceDto, SelectedModelDto, ServerKeyDto, ServerModelDto,
+        TranscriptionJobDto, TranscriptionPhaseDto, TranscriptionSnapshotDto, WhisperModelDto,
     };
 
     let models_directory = "~/Library/Application Support/com.channprj.BackupMic/whisper-models";
@@ -103,9 +103,10 @@ fn transcription_fixture_is_exactly_what_rust_sends() {
             source: ModelSourceDto::Catalog,
             id: Some("medium".to_owned()),
             label: "Medium".to_owned(),
-            file_display: format!("{models_directory}/ggml-medium.bin"),
+            file_display: Some(format!("{models_directory}/ggml-medium.bin")),
             ready: true,
         },
+        server_model: ServerModelDto::new(ServerKeyDto::Saved),
         models: WHISPER_MODELS
             .iter()
             .map(|model| WhisperModelDto {

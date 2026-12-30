@@ -1,4 +1,5 @@
-//! Transcribing backed-up recordings with whisper.cpp: settings, models, and their state.
+//! Transcribing backed-up recordings, on the server or with whisper.cpp: settings, models, and
+//! their state.
 //!
 //! Transcription stays outside the backup run on purpose. A backup's guarantees — copy, verify,
 //! convert, retire — must not wait on a model that can take longer than the recording itself,
@@ -11,41 +12,48 @@ pub mod helper;
 pub mod models;
 mod output;
 mod queue;
+pub mod server;
 mod timeline;
 mod translate;
 mod worker;
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use backup_core::{
     audit_log::{AuditDurability, AuditEvent, AuditLevel, AuditValue},
     error::{CoreError, PublicError, PublicErrorCode},
-    transcription::{ModelChoice, TranscriptionSettings, WHISPER_MODELS, whisper_model},
+    transcription::{
+        ModelChoice, SERVER_MODEL, SERVER_MODEL_LABEL, TranscriptionSettings, WHISPER_MODELS,
+        whisper_model,
+    },
 };
 use parking_lot::Mutex;
 use tauri::{AppHandle, Emitter as _};
 
 use crate::{app_state::AppState, clock, dto::destination_display_for};
 use dto::{
-    ModelDownloadDto, ModelSourceDto, SelectedModelDto, TranscriptionFolder, TranscriptionJobDto,
-    TranscriptionSnapshotDto, WhisperModelDto,
+    ModelDownloadDto, ModelSourceDto, SelectedModelDto, ServerKeyDto, ServerModelDto,
+    TranscriptionFolder, TranscriptionJobDto, TranscriptionSnapshotDto, WhisperModelDto,
 };
 use models::{
     CurlFetcher, DownloadError, catalog_model_installed, catalog_model_path, install_catalog_model,
     regular_file_len,
 };
+use server::{KeyError, Server};
 
 pub const TRANSCRIPTION_SNAPSHOT_EVENT: &str = "transcription-snapshot-changed";
 const DOWNLOAD_PUBLISH_INTERVAL: Duration = Duration::from_millis(500);
+/// How long a quitting app waits for the queue to stop what it is running.
+const STOP_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Where models and transcripts go until the user picks somewhere else.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,6 +70,9 @@ pub struct TranscriptionService {
 struct Inner {
     state: AppState,
     defaults: TranscriptionDefaults,
+    server: Server,
+    /// What is known about the API key, once it was needed.
+    server_key: Mutex<Option<ServerKeyDto>>,
     home: Option<PathBuf>,
     runtime: Mutex<Runtime>,
     /// Serialises settings writes, so two quick edits cannot each persist half of a change.
@@ -70,9 +81,22 @@ struct Inner {
     wake: std::sync::Mutex<bool>,
     wake_signal: std::sync::Condvar,
     shutting_down: AtomicBool,
+    /// Held while the queue may be running another program, so a quit can wait for its end.
+    at_work: Mutex<()>,
     /// Recordings that failed during this app session, so one bad file cannot loop forever.
     /// Cleared whenever the settings change or the user asks for a run.
     skipped: Mutex<HashSet<String>>,
+    /// Recordings the server failed on, by recording id. They are tried again later, and others
+    /// go first until then. Cleared like `skipped`.
+    held: Mutex<HashMap<String, Hold>>,
+    /// Until when the server takes nothing. Cleared like `skipped`.
+    server_closed_until: Mutex<Option<SystemTime>>,
+}
+
+/// By the clock on the wall, because [`Instant`] stands still while the Mac sleeps.
+struct Hold {
+    failures: u32,
+    until: SystemTime,
 }
 
 struct Runtime {
@@ -94,7 +118,7 @@ struct ActiveDownload {
 impl TranscriptionService {
     /// Loads the stored settings. A corrupt row is reported and replaced by the defaults — with
     /// transcription off — rather than stopping the backup app from starting.
-    pub fn new(state: AppState, defaults: TranscriptionDefaults) -> Self {
+    pub fn new(state: AppState, defaults: TranscriptionDefaults, server: Server) -> Self {
         let stored = state.ledger.lock().read_transcription_settings();
         let settings = stored.unwrap_or_else(|error| {
             state.report_failure("transcription_setup", "settings_read", &error, None, None);
@@ -106,6 +130,8 @@ impl TranscriptionService {
             inner: Arc::new(Inner {
                 state,
                 defaults,
+                server,
+                server_key: Mutex::new(None),
                 home,
                 runtime: Mutex::new(Runtime {
                     settings,
@@ -119,7 +145,10 @@ impl TranscriptionService {
                 wake: std::sync::Mutex::new(false),
                 wake_signal: std::sync::Condvar::new(),
                 shutting_down: AtomicBool::new(false),
+                at_work: Mutex::new(()),
                 skipped: Mutex::new(HashSet::new()),
+                held: Mutex::new(HashMap::new()),
+                server_closed_until: Mutex::new(None),
             }),
         }
     }
@@ -155,26 +184,79 @@ impl TranscriptionService {
         chosen.clone().unwrap_or_else(|| default.clone())
     }
 
-    /// The model file transcription would load, whether or not it is there yet.
-    pub fn selected_model_path(&self) -> PathBuf {
+    /// The model file transcription would load, whether or not it is there yet; none for the
+    /// model on the server.
+    pub fn selected_model_path(&self) -> Option<PathBuf> {
         let model = self.inner.runtime.lock().settings.model.clone();
         match model {
-            ModelChoice::Catalog { id } => whisper_model(&id).map_or_else(
+            ModelChoice::Server => None,
+            ModelChoice::Catalog { id } => Some(whisper_model(&id).map_or_else(
                 || self.models_directory().join(format!("ggml-{id}.bin")),
                 |model| catalog_model_path(&self.models_directory(), model),
-            ),
-            ModelChoice::Custom { path } => path,
+            )),
+            ModelChoice::Custom { path } => Some(path),
         }
     }
 
-    /// Whether the selected model can be loaded now: a catalog model must be fully downloaded,
-    /// and a picked file must still be a regular file.
+    /// Whether the selected model can be used now: the server needs an API key it has not
+    /// refused, a catalog model must be fully downloaded, and a picked file must still be a
+    /// regular file.
     pub fn selected_model_ready(&self) -> bool {
         let model = self.inner.runtime.lock().settings.model.clone();
         match model {
+            ModelChoice::Server => self.server_key() == ServerKeyDto::Saved,
             ModelChoice::Catalog { id } => whisper_model(&id)
                 .is_some_and(|model| catalog_model_installed(&self.models_directory(), model)),
             ModelChoice::Custom { path } => regular_file_len(&path).is_some_and(|len| len > 0),
+        }
+    }
+
+    pub fn server_key(&self) -> ServerKeyDto {
+        let known = *self.inner.server_key.lock();
+        known.unwrap_or_else(|| match self.read_server_key() {
+            Some(_) => ServerKeyDto::Saved,
+            None => ServerKeyDto::Missing,
+        })
+    }
+
+    /// The API key itself. A Keychain that cannot be read counts as empty until the user asks for
+    /// another try, because reading a locked one asks for the password every time.
+    fn read_server_key(&self) -> Option<String> {
+        let mut known = self.inner.server_key.lock();
+        let key = self.inner.server.keychain.read().unwrap_or_default();
+        *known = Some(match key {
+            Some(_) => ServerKeyDto::Saved,
+            None => ServerKeyDto::Missing,
+        });
+        key
+    }
+
+    /// Saves a new API key and tries the waiting recordings with it.
+    ///
+    /// Blocking: it asks the server about the key first.
+    pub fn save_server_key(&self, key: &str) -> Result<(), KeyError> {
+        self.inner.server.save_key(key.trim())?;
+        *self.inner.server_key.lock() = Some(ServerKeyDto::Saved);
+        self.request_run();
+        Ok(())
+    }
+
+    /// Forgets the API key and stops a recording being sent with it. Blocking.
+    pub fn delete_server_key(&self) -> Result<(), KeyError> {
+        self.inner.server.keychain.delete()?;
+        *self.inner.server_key.lock() = Some(ServerKeyDto::Missing);
+        if self.settings().model == ModelChoice::Server {
+            self.cancel_job();
+        }
+        self.wake();
+        Ok(())
+    }
+
+    /// Marks the API key as refused, unless it was replaced while `used` was on its way.
+    fn reject_server_key(&self, used: &str) {
+        let mut known = self.inner.server_key.lock();
+        if matches!(self.inner.server.keychain.read(), Ok(Some(saved)) if saved == used) {
+            *known = Some(ServerKeyDto::Rejected);
         }
     }
 
@@ -206,12 +288,21 @@ impl TranscriptionService {
                 installed: catalog_model_installed(&models_directory, model),
             })
             .collect();
+        let server_model = ServerModelDto::new(self.server_key());
+        let file_display = self.selected_model_path().map(|path| self.display(&path));
         let selected_model = match &settings.model {
+            ModelChoice::Server => SelectedModelDto {
+                source: ModelSourceDto::Server,
+                id: Some(SERVER_MODEL.to_owned()),
+                label: SERVER_MODEL_LABEL.to_owned(),
+                file_display,
+                ready: self.selected_model_ready(),
+            },
             ModelChoice::Catalog { id } => SelectedModelDto {
                 source: ModelSourceDto::Catalog,
                 id: Some(id.clone()),
                 label: whisper_model(id).map_or_else(|| id.clone(), |model| model.label.into()),
-                file_display: self.display(&self.selected_model_path()),
+                file_display,
                 ready: self.selected_model_ready(),
             },
             ModelChoice::Custom { path } => SelectedModelDto {
@@ -221,7 +312,7 @@ impl TranscriptionService {
                     .file_name()
                     .map(|name| crate::dto::safe_label(&name.to_string_lossy()))
                     .unwrap_or_default(),
-                file_display: self.display(path),
+                file_display,
                 ready: self.selected_model_ready(),
             },
         };
@@ -234,6 +325,7 @@ impl TranscriptionService {
             models_directory_display: self.display(&models_directory),
             models_directory_is_default: settings.models_directory.is_none(),
             selected_model,
+            server_model,
             models,
             download,
             formats: settings.formats,
@@ -275,8 +367,11 @@ impl TranscriptionService {
         occurred_at: &str,
         change: impl FnOnce(&mut TranscriptionSettings) -> Result<(), CoreError>,
     ) -> Result<(), CoreError> {
-        let mut next = self.settings();
+        let previous = self.settings();
+        let mut next = previous.clone();
         change(&mut next)?;
+        let leaves_server =
+            previous.model == ModelChoice::Server && next.model != ModelChoice::Server;
         self.inner
             .state
             .ledger
@@ -287,9 +382,20 @@ impl TranscriptionService {
             runtime.settings = next;
             runtime.error = None;
         }
-        self.inner.skipped.lock().clear();
+        self.forget_failures();
+        if leaves_server {
+            // Choosing a model on this Mac means that nothing more of a recording is sent.
+            self.cancel_job();
+        }
         self.wake();
         Ok(())
+    }
+
+    /// Lets every recording be tried again at once.
+    fn forget_failures(&self) {
+        self.inner.skipped.lock().clear();
+        self.inner.held.lock().clear();
+        *self.inner.server_closed_until.lock() = None;
     }
 
     pub fn download_active(&self) -> bool {
@@ -473,8 +579,9 @@ mod tests {
     use backup_core::{ledger::Ledger, transcription::WhisperOptions};
 
     use super::*;
+    use crate::platform::macos::keychain::throwaway;
 
-    fn service() -> (TranscriptionService, tempfile::TempDir) {
+    pub(super) fn service() -> (TranscriptionService, tempfile::TempDir) {
         let root = tempfile::tempdir().unwrap();
         let ledger = Ledger::open(root.path().join("ledger.sqlite3")).unwrap();
         let destination = root.path().join("Backup Mic");
@@ -486,31 +593,107 @@ mod tests {
                 models_directory: root.path().join("whisper-models"),
                 output_directory: root.path().join("Transcripts"),
             },
+            // Nothing listens there, so a key is saved without an answer about it.
+            Server {
+                origin: "http://127.0.0.1:1".to_owned(),
+                keychain: throwaway(root.path()),
+            },
         );
         (service, root)
     }
 
+    fn choose(service: &TranscriptionService, model: ModelChoice) {
+        service
+            .update_settings("2026-10-28T01:00:00Z", |settings| {
+                settings.model = model;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    fn medium() -> ModelChoice {
+        ModelChoice::Catalog {
+            id: "medium".to_owned(),
+        }
+    }
+
     #[test]
-    fn a_fresh_install_selects_medium_and_reports_it_missing() {
+    fn a_fresh_install_selects_the_server_and_reports_its_key_missing() {
         let (service, root) = service();
         let snapshot = service.snapshot();
 
         assert!(!snapshot.enabled);
-        assert_eq!(snapshot.selected_model.id.as_deref(), Some("medium"));
+        assert_eq!(snapshot.selected_model.source, ModelSourceDto::Server);
+        assert_eq!(snapshot.selected_model.id.as_deref(), Some(SERVER_MODEL));
+        assert_eq!(snapshot.selected_model.file_display, None);
         assert!(!snapshot.selected_model.ready);
+        assert_eq!(snapshot.server_model.key, ServerKeyDto::Missing);
         assert!(snapshot.models_directory_is_default);
         assert!(snapshot.output_directory_is_default);
         assert_eq!(snapshot.models.len(), WHISPER_MODELS.len());
         assert!(snapshot.models.iter().all(|model| !model.installed));
+        assert_eq!(service.selected_model_path(), None);
+
+        choose(&service, medium());
         assert_eq!(
             service.selected_model_path(),
-            root.path().join("whisper-models/ggml-medium.bin")
+            Some(root.path().join("whisper-models/ggml-medium.bin"))
         );
+    }
+
+    #[test]
+    fn a_refused_key_waits_for_another_one_or_another_try() {
+        const KEY: &str = "sk-example-AAAAAAAAAAAAAAAA_-";
+        const NEXT: &str = "sk-example-BBBBBBBBBBBBBBBB_-";
+        let (service, _root) = service();
+        assert_eq!(service.save_server_key(" short "), Err(KeyError::Rejected));
+        assert!(!service.selected_model_ready());
+        service.save_server_key(&format!(" {KEY}\n")).unwrap();
+        assert!(service.selected_model_ready());
+
+        service.reject_server_key(KEY);
+        assert_eq!(service.server_key(), ServerKeyDto::Rejected);
+        assert!(!service.selected_model_ready());
+        choose(&service, ModelChoice::Server);
+        assert_eq!(service.server_key(), ServerKeyDto::Rejected);
+        service.request_run();
+        assert!(service.selected_model_ready(), "the user asked for a try");
+
+        service.reject_server_key(KEY);
+        service.save_server_key(NEXT).unwrap();
+        service.reject_server_key(KEY);
+        assert!(
+            service.selected_model_ready(),
+            "an answer about the key before says nothing about this one"
+        );
+
+        service.delete_server_key().unwrap();
+        assert_eq!(service.server_key(), ServerKeyDto::Missing);
+    }
+
+    #[test]
+    fn leaving_the_server_stops_the_recording_that_is_being_sent() {
+        let (service, _root) = service();
+        let cancelled = || {
+            let mut runtime = service.inner.runtime.lock();
+            std::mem::take(&mut runtime.job_cancel).load(Ordering::SeqCst)
+        };
+        choose(&service, ModelChoice::Server);
+        assert!(!cancelled());
+        choose(&service, medium());
+        assert!(cancelled());
+        service.delete_server_key().unwrap();
+        assert!(!cancelled(), "Whisper does not need the key");
+        choose(&service, ModelChoice::Server);
+        assert!(!cancelled());
+        service.delete_server_key().unwrap();
+        assert!(cancelled());
     }
 
     #[test]
     fn a_model_at_its_catalog_size_counts_as_installed() {
         let (service, root) = service();
+        choose(&service, medium());
         let model = whisper_model("medium").unwrap();
         let models = root.path().join("whisper-models");
         fs::create_dir_all(&models).unwrap();

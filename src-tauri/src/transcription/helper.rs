@@ -18,15 +18,12 @@ use std::{
     time::Duration,
 };
 
-use backup_core::{error::CoreError, transcription::WhisperOptions};
+use backup_core::{dictionary::DictionaryContext, transcription::WhisperOptions};
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 
-use super::engine::{EngineError, PcmWav, Transcript, TranscriptionEngine, WhisperEngine};
-use crate::platform::macos::{
-    audio::decode_for_transcription,
-    priority::{Priority, command_at},
-};
+use super::engine::{EngineError, PcmWav, Transcript, TranscriptionEngine, WhisperEngine, decode};
+use crate::platform::macos::priority::{Priority, command_at};
 
 /// The first argument that makes this executable the helper instead of the app.
 pub const FLAG: &str = "--transcription-helper";
@@ -207,29 +204,21 @@ impl TranscriptionEngine for HelperEngine {
     fn transcribe(
         &mut self,
         audio_path: &Path,
-        model_path: &Path,
+        model_path: Option<&Path>,
         options: &WhisperOptions,
-        prompt: Option<&str>,
+        dictionary: &DictionaryContext,
         cancel: &AtomicBool,
         progress: Box<dyn FnMut(i32) + Send>,
     ) -> Result<(Transcript, u64), EngineError> {
+        let model = model_path.ok_or(EngineError::ModelUnavailable)?.to_owned();
         // Decoded on this side, so a killed helper leaves no file behind.
-        let directory = tempfile::tempdir().map_err(|_| EngineError::DecodeFailed)?;
-        let wav = directory.path().join("transcription.wav");
-        decode_for_transcription(audio_path, &wav, &|| cancel.load(Ordering::SeqCst)).map_err(
-            |error| match error {
-                CoreError::Cancelled => EngineError::Cancelled,
-                _ => EngineError::DecodeFailed,
-            },
-        )?;
-        let duration_ms = PcmWav::open(&wav)
-            .map_err(|_| EngineError::DecodeFailed)?
-            .duration_ms();
+        let (directory, wav, decoded) = decode(audio_path, cancel)?;
+        let duration_ms = decoded.duration_ms();
         let request = Request {
             wav,
-            model: model_path.to_owned(),
+            model,
             options: options.clone(),
-            prompt: prompt.map(str::to_owned),
+            prompt: dictionary.prompt().map(str::to_owned),
         };
         let transcript = self.run(&request, directory, cancel, progress)?;
         Ok((transcript, duration_ms))

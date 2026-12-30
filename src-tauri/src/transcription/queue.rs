@@ -177,7 +177,8 @@ pub struct Finished {
 /// Everything one transcription needs besides the recording itself.
 pub struct Job<'a> {
     pub output_root: &'a Path,
-    pub model_path: &'a Path,
+    /// The model's file, unless the model runs on the server.
+    pub model_path: Option<&'a Path>,
     pub model_label: &'a str,
     pub options: &'a WhisperOptions,
     pub dictionary: &'a DictionaryContext,
@@ -206,7 +207,7 @@ pub fn transcribe_one(
         &candidate.audio_path,
         job.model_path,
         job.options,
-        job.dictionary.prompt(),
+        job.dictionary,
         &job.cancel,
         progress,
     )?;
@@ -260,7 +261,8 @@ pub fn transcribe_one(
 
 /// The transcript in the target language, keeping every segment's timing.
 ///
-/// A recording already spoken in the target language is copied rather than sent to the model.
+/// A recording known to be in the target language is copied rather than sent to the model. The
+/// server does not say which language it heard, so there that takes a language the user chose.
 fn translate_transcript(
     transcript: &Transcript,
     translation: TranslationJob<'_>,
@@ -482,14 +484,14 @@ mod tests {
         fn transcribe(
             &mut self,
             audio_path: &Path,
-            _model_path: &Path,
+            _model_path: Option<&Path>,
             _options: &WhisperOptions,
-            prompt: Option<&str>,
+            dictionary: &DictionaryContext,
             cancel: &AtomicBool,
             mut progress: Box<dyn FnMut(i32) + Send>,
         ) -> Result<(Transcript, u64), EngineError> {
             self.calls += 1;
-            self.prompt = prompt.map(str::to_owned);
+            self.prompt = dictionary.prompt().map(str::to_owned);
             assert!(audio_path.is_file());
             if cancel.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(EngineError::Cancelled);
@@ -538,7 +540,7 @@ mod tests {
         );
         let job = Job {
             output_root: fixture.output.path(),
-            model_path: Path::new("/models/ggml-medium.bin"),
+            model_path: Some(Path::new("/models/ggml-medium.bin")),
             model_label: "Medium",
             options: &settings.whisper,
             dictionary: &dictionary,
@@ -594,7 +596,7 @@ mod tests {
         );
         let job = Job {
             output_root: fixture.output.path(),
-            model_path: Path::new("/models/ggml-medium.bin"),
+            model_path: Some(Path::new("/models/ggml-medium.bin")),
             model_label: "Medium",
             options: &settings.whisper,
             dictionary: &DictionaryContext::default(),
@@ -693,7 +695,7 @@ mod tests {
         );
         let job = Job {
             output_root: fixture.output.path(),
-            model_path: Path::new("/models/ggml-medium.bin"),
+            model_path: Some(Path::new("/models/ggml-medium.bin")),
             model_label: "Medium",
             options: &settings.whisper,
             dictionary: &dictionary,
@@ -770,7 +772,7 @@ mod tests {
             };
             let job = Job {
                 output_root: fixture.output.path(),
-                model_path: Path::new("/models/ggml-medium.bin"),
+                model_path: Some(Path::new("/models/ggml-medium.bin")),
                 model_label: "Medium",
                 options: &settings.whisper,
                 dictionary: &DictionaryContext::default(),
@@ -826,7 +828,7 @@ mod tests {
         );
         let job = Job {
             output_root: fixture.output.path(),
-            model_path: Path::new("/models/ggml-medium.bin"),
+            model_path: Some(Path::new("/models/ggml-medium.bin")),
             model_label: "Medium",
             options: &settings.whisper,
             dictionary: &DictionaryContext::default(),

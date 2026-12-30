@@ -13,7 +13,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use backup_core::transcription::WhisperOptions;
+use backup_core::{
+    dictionary::{DictionaryContext, DictionaryEntry},
+    transcription::WhisperOptions,
+};
 use backup_mic_lib::transcription::{
     engine::{EngineError, TranscriptionEngine as _},
     helper::{FLAG, HelperEngine},
@@ -135,9 +138,9 @@ fn a_missing_model_is_reported_and_unloading_ends_the_process() {
     for _ in 0..2 {
         let result = engine.transcribe(
             &fixture.audio,
-            &fixture.directory.path().join("missing.bin"),
+            Some(&fixture.directory.path().join("missing.bin")),
             &WhisperOptions::default(),
-            None,
+            &DictionaryContext::default(),
             &AtomicBool::new(false),
             Box::new(|_| {}),
         );
@@ -158,9 +161,9 @@ fn a_helper_that_dies_fails_the_recording_instead_of_hanging() {
     let mut engine = HelperEngine::new(PathBuf::from("/usr/bin/true"));
     let result = engine.transcribe(
         &fixture.audio,
-        Path::new("/models/any.bin"),
+        Some(Path::new("/models/any.bin")),
         &WhisperOptions::default(),
-        None,
+        &DictionaryContext::default(),
         &AtomicBool::new(false),
         Box::new(|_| {}),
     );
@@ -183,9 +186,9 @@ fn cancelling_returns_promptly_and_leaves_no_process() {
         });
         let result = engine.transcribe(
             &fixture.audio,
-            &model,
+            Some(&model),
             &WhisperOptions::default(),
-            None,
+            &DictionaryContext::default(),
             &cancel,
             Box::new(|_| {}),
         );
@@ -276,9 +279,17 @@ fn transcribes_synthesized_stereo_speech_and_honours_cancellation() {
     let (transcript, duration_ms) = engine
         .transcribe(
             &stereo,
-            &model,
+            Some(&model),
             &options,
-            Some("Backup Mic"),
+            &DictionaryContext::compile(
+                true,
+                &[DictionaryEntry {
+                    id: "dictionary-1".to_owned(),
+                    term: "Backup Mic".to_owned(),
+                    aliases: Vec::new(),
+                    enabled: true,
+                }],
+            ),
             &AtomicBool::new(false),
             Box::new(move |percent| *reported.lock().unwrap() = percent),
         )
@@ -305,9 +316,9 @@ fn transcribes_synthesized_stereo_speech_and_honours_cancellation() {
 
     let cancelled = engine.transcribe(
         &stereo,
-        &model,
+        Some(&model),
         &options,
-        None,
+        &DictionaryContext::default(),
         &AtomicBool::new(true),
         Box::new(|_| {}),
     );
