@@ -15,6 +15,9 @@ pub const POPOVER: &str = "main";
 pub const SETTINGS: &str = "settings";
 
 /// How long a hidden window is kept, so that reopening it soon is immediate.
+///
+/// shortcut: tao never frees an `NSWindow` it created, so each rebuild leaves about 0.4 MB behind;
+/// keep windows longer if they are ever rebuilt hundreds of times between two launches.
 const HIDDEN_LIFETIME: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
