@@ -1,6 +1,6 @@
 use std::{
     fs::{self, File, OpenOptions},
-    io::{BufReader, Read, Write},
+    io::{Read, Write},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -18,7 +18,7 @@ use crate::{
     destination::{DestinationDisposition, DestinationPlan, required_copy_bytes},
     error::CoreError,
     filesystem::{is_safe_additional_relative_path, is_safe_relative_path, modified_nanos},
-    hash::{FileDigest, HASH_BUFFER_BYTES, hash_reader_checked},
+    hash::{FileDigest, HASH_BUFFER_BYTES, bypass_cache, hash_file_checked, open_uncached},
     ledger::{Ledger, VerifiedRecording},
     recording::AdditionalFileObservation,
     source::SourceId,
@@ -256,10 +256,7 @@ pub fn execute_additional_file_copy(
         .parent()
         .ok_or(CoreError::DestinationUnavailable)?;
     let mut partial = create_owned_partial(parent)?;
-    let mut input = BufReader::with_capacity(
-        HASH_BUFFER_BYTES,
-        File::open(&source_path).map_err(CoreError::CopyFailed)?,
-    );
+    let mut input = open_uncached(&source_path)?;
     let mut hasher = Sha256::new();
     let mut copied = 0_u64;
     let mut buffer = vec![0_u8; HASH_BUFFER_BYTES];
@@ -298,13 +295,7 @@ pub fn execute_additional_file_copy(
     {
         return Err(CoreError::SourceChanged);
     }
-    let artifact_digest = hash_reader_checked(
-        BufReader::with_capacity(
-            HASH_BUFFER_BYTES,
-            File::open(partial.path()).map_err(CoreError::CopyFailed)?,
-        ),
-        |_| cancellation.check(),
-    )?;
+    let artifact_digest = hash_file_checked(partial.path(), |_| cancellation.check())?;
     if artifact_digest != expected {
         return Err(CoreError::HashMismatch);
     }
@@ -366,10 +357,7 @@ fn copy_and_verify(
 ) -> Result<FileDigest, CoreError> {
     let initial_metadata = checked_source_metadata(source_path, plan, faults)?;
     faults.check(CopyFaultPoint::SourceOpen)?;
-    let mut source = BufReader::with_capacity(
-        HASH_BUFFER_BYTES,
-        File::open(source_path).map_err(CoreError::CopyFailed)?,
-    );
+    let mut source = open_uncached(source_path)?;
     let parent = destination_path
         .parent()
         .ok_or(CoreError::DestinationUnavailable)?;
@@ -427,18 +415,12 @@ fn copy_and_verify(
         return Err(CoreError::SourceChanged);
     }
     faults.check(CopyFaultPoint::DestinationHash)?;
-    let destination_digest = hash_reader_checked(
-        BufReader::with_capacity(
-            HASH_BUFFER_BYTES,
-            File::open(partial.path()).map_err(CoreError::CopyFailed)?,
-        ),
-        |bytes| {
-            cancellation.check()?;
-            progress.record_verification(bytes);
-            observer(progress, crate::state::CurrentStage::Sha256Verification);
-            Ok(())
-        },
-    )?;
+    let destination_digest = hash_file_checked(partial.path(), |bytes| {
+        cancellation.check()?;
+        progress.record_verification(bytes);
+        observer(progress, crate::state::CurrentStage::Sha256Verification);
+        Ok(())
+    })?;
     if destination_digest != source_digest {
         return Err(CoreError::HashMismatch);
     }
@@ -446,13 +428,7 @@ fn copy_and_verify(
     match partial.persist_noclobber(destination_path) {
         Ok(file) => drop(file),
         Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
-            let existing = hash_reader_checked(
-                BufReader::with_capacity(
-                    HASH_BUFFER_BYTES,
-                    File::open(destination_path).map_err(CoreError::CopyFailed)?,
-                ),
-                |_| cancellation.check(),
-            )?;
+            let existing = hash_file_checked(destination_path, |_| cancellation.check())?;
             if existing != source_digest {
                 return Err(CoreError::DestinationUnavailable);
             }
@@ -477,17 +453,11 @@ fn verify_reused(
 ) -> Result<FileDigest, CoreError> {
     checked_source_metadata(source_path, plan, faults)?;
     faults.check(CopyFaultPoint::SourceOpen)?;
-    let source_digest = hash_reader_checked(
-        BufReader::with_capacity(
-            HASH_BUFFER_BYTES,
-            File::open(source_path).map_err(CoreError::CopyFailed)?,
-        ),
-        |_bytes| {
-            cancellation.check()?;
-            faults.check(CopyFaultPoint::SourceRead)?;
-            Ok(())
-        },
-    )?;
+    let source_digest = hash_file_checked(source_path, |_bytes| {
+        cancellation.check()?;
+        faults.check(CopyFaultPoint::SourceRead)?;
+        Ok(())
+    })?;
     faults.check(CopyFaultPoint::SourceReread)?;
     let final_metadata = fs::symlink_metadata(source_path).map_err(CoreError::CopyFailed)?;
     if !final_metadata.file_type().is_file()
@@ -504,18 +474,12 @@ fn verify_reused(
         return Err(CoreError::DestinationUnavailable);
     }
     faults.check(CopyFaultPoint::DestinationHash)?;
-    let destination_digest = hash_reader_checked(
-        BufReader::with_capacity(
-            HASH_BUFFER_BYTES,
-            File::open(destination_path).map_err(CoreError::CopyFailed)?,
-        ),
-        |bytes| {
-            cancellation.check()?;
-            progress.record_verification(bytes);
-            observer(progress, crate::state::CurrentStage::Sha256Verification);
-            Ok(())
-        },
-    )?;
+    let destination_digest = hash_file_checked(destination_path, |bytes| {
+        cancellation.check()?;
+        progress.record_verification(bytes);
+        observer(progress, crate::state::CurrentStage::Sha256Verification);
+        Ok(())
+    })?;
     if destination_digest != source_digest {
         return Err(CoreError::HashMismatch);
     }
@@ -550,6 +514,7 @@ fn create_owned_partial(directory: &Path) -> Result<NamedTempFile, CoreError> {
         }
         match options.open(&path) {
             Ok(file) => {
+                bypass_cache(&file);
                 let temp_path = TempPath::try_from_path(path).map_err(CoreError::CopyFailed)?;
                 return Ok(NamedTempFile::from_parts(file, temp_path));
             }
