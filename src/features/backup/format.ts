@@ -39,40 +39,6 @@ export function isWaitingForDevice(snapshot: AppSnapshot) {
   return snapshot.phase === "detecting" && snapshot.message_code === "waiting_for_device";
 }
 
-export function stageLabel(snapshot: AppSnapshot) {
-  if (isWaitingForDevice(snapshot)) {
-    return "녹음기를 연결하면 백업을 자동으로 시작합니다.";
-  }
-  if (snapshot.phase === "scanning") {
-    return "연결된 녹음기에서 백업할 WAV 파일을 확인하고 있습니다";
-  }
-  if (snapshot.phase === "checking_capacity") {
-    return "백업에 필요한 저장 공간을 확인하고 있습니다";
-  }
-  if (snapshot.current_stage === "copy") {
-    return "WAV 파일을 백업 폴더로 복사하고 있습니다";
-  }
-  if (snapshot.current_stage === "source_verification") {
-    return "복사한 WAV의 크기와 SHA-256을 확인하고 있습니다";
-  }
-  if (snapshot.current_stage === "conversion") {
-    return "복사한 WAV를 128kbps M4A로 변환하고 있습니다";
-  }
-  if (snapshot.current_stage === "artifact_verification") {
-    return "변환한 M4A의 오디오 정보와 SHA-256을 확인하고 있습니다";
-  }
-  if (snapshot.current_stage === "source_revalidation") {
-    return "휴지통으로 옮기기 전에 외장 디스크 원본을 다시 확인하고 있습니다";
-  }
-  if (snapshot.current_stage === "trash") {
-    return "검증을 마친 원본을 휴지통으로 옮기고 있습니다";
-  }
-  if (snapshot.phase === "detecting") {
-    return "연결된 녹음기를 확인하고 있습니다";
-  }
-  return "백업을 시작할 준비를 하고 있습니다";
-}
-
 export function activeTitle(snapshot: AppSnapshot) {
   if (isWaitingForDevice(snapshot)) return "녹음기 연결을 기다리는 중";
   if (snapshot.phase === "scanning") return "백업할 파일을 찾는 중";
@@ -115,7 +81,9 @@ export function activityLabel(code: string, sourceLabel: string | null) {
   return sourceLabel ? `${sourceLabel} · ${message}` : message;
 }
 
-export function retirementOutcomeLabel(outcome: AppSnapshot["sources"][number]["retirement_outcome"]) {
+export function retirementOutcomeLabel(
+  outcome: AppSnapshot["sources"][number]["retirement_outcome"],
+) {
   const labels = {
     inactive: null,
     preparing: "이동 준비 중",
@@ -133,7 +101,8 @@ export function errorCopy(messageCode: string) {
   const messages: Record<string, { title: string; detail: string }> = {
     insufficient_capacity: {
       title: "저장 공간이 부족합니다",
-      detail: "백업 폴더에 10GB 여유 공간을 확보한 뒤 다시 시도해 주세요.",
+      detail:
+        "백업 폴더의 여유 공간을 늘리거나, 설정에서 남길 여유 공간을 줄인 뒤 다시 시도해 주세요.",
     },
     device_removed: {
       title: "녹음기 연결이 끊겼습니다",
@@ -282,4 +251,23 @@ export function errorCopy(messageCode: string) {
       detail: "잠시 후 다시 시도해 주세요.",
     }
   );
+}
+
+export interface ActionError {
+  messageCode: string;
+  title: string;
+  detail: string;
+}
+
+/** The copy for a command Rust refused; `title` names the action the user tried. */
+export function describeError(
+  error: unknown,
+  { fallback = "operation_failed", title }: { fallback?: string; title?: string } = {},
+): ActionError {
+  const messageCode =
+    typeof error === "object" && error !== null && "message_code" in error
+      ? String(error.message_code)
+      : fallback;
+  const copy = errorCopy(messageCode);
+  return { messageCode, title: title ?? copy.title, detail: copy.detail };
 }

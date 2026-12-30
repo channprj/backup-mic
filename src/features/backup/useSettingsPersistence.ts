@@ -1,29 +1,12 @@
 import { useEffect, useState } from "react";
 import type { BackupActions } from "./client";
-import type {
-  AppSnapshot,
-  BackupRule,
-  BackupRuleDraft,
-} from "./contracts";
-import { errorCopy } from "./format";
+import type { AppSnapshot, BackupRule, BackupRuleDraft } from "./contracts";
+import { describeError, type ActionError } from "./format";
 
 type Settings = AppSnapshot["settings"];
 type SettingKey = keyof Settings;
 
-export interface ActionError {
-  messageCode: string;
-  title: string;
-  detail: string;
-}
-
-function commandError(error: unknown): ActionError {
-  if (typeof error === "object" && error !== null && "message_code" in error) {
-    const messageCode = String(error.message_code);
-    return { messageCode, ...errorCopy(messageCode) };
-  }
-  const messageCode = "setting_save_failed";
-  return { messageCode, ...errorCopy(messageCode) };
-}
+const fallback = "setting_save_failed";
 
 /**
  * Owns the settings window's view of Rust state and every write it can make.
@@ -33,10 +16,7 @@ function commandError(error: unknown): ActionError {
  * only ever moves forward by revision, so a slow reply cannot overwrite newer state that arrived
  * from the snapshot event in the meantime.
  */
-export function useSettingsPersistence(
-  snapshot: AppSnapshot,
-  actions: BackupActions,
-) {
+export function useSettingsPersistence(snapshot: AppSnapshot, actions: BackupActions) {
   const [viewSnapshot, setViewSnapshot] = useState(snapshot);
   const [pending, setPending] = useState<Set<SettingKey>>(new Set());
   const [destinationPending, setDestinationPending] = useState(false);
@@ -45,9 +25,7 @@ export function useSettingsPersistence(
   const [busyRuleId, setBusyRuleId] = useState<string | null>(null);
 
   useEffect(() => {
-    setViewSnapshot((current) =>
-      snapshot.revision > current.revision ? snapshot : current,
-    );
+    setViewSnapshot((current) => (snapshot.revision > current.revision ? snapshot : current));
   }, [snapshot]);
 
   function markPending(key: SettingKey, value: boolean) {
@@ -79,13 +57,9 @@ export function useSettingsPersistence(
         return {
           ...persisted,
           artifact_format:
-            key === "m4a_conversion"
-              ? persisted.artifact_format
-              : current.artifact_format,
+            key === "m4a_conversion" ? persisted.artifact_format : current.artifact_format,
           retirement_mode:
-            key === "automatic_trash"
-              ? persisted.retirement_mode
-              : current.retirement_mode,
+            key === "automatic_trash" ? persisted.retirement_mode : current.retirement_mode,
           settings: {
             ...current.settings,
             [key]: persisted.settings[key],
@@ -97,10 +71,7 @@ export function useSettingsPersistence(
         ...current,
         settings: { ...current.settings, [key]: previous },
       }));
-      setActionError({
-        ...commandError(error),
-        title: "설정을 저장하지 못했습니다",
-      });
+      setActionError(describeError(error, { fallback, title: "설정을 저장하지 못했습니다" }));
     } finally {
       markPending(key, false);
     }
@@ -120,17 +91,11 @@ export function useSettingsPersistence(
         retirement_mode: current.retirement_mode,
         settings: current.settings,
       }));
-      if (
-        persisted.destination_display &&
-        persisted.destination_display !== previousDisplay
-      ) {
+      if (persisted.destination_display && persisted.destination_display !== previousDisplay) {
         setDestinationStatus("백업 폴더가 변경되었습니다");
       }
     } catch (error) {
-      setActionError({
-        ...commandError(error),
-        title: "백업 폴더를 변경하지 못했습니다",
-      });
+      setActionError(describeError(error, { fallback, title: "백업 폴더를 변경하지 못했습니다" }));
     } finally {
       setDestinationPending(false);
     }
@@ -149,7 +114,7 @@ export function useSettingsPersistence(
       setViewSnapshot(await operation());
       return true;
     } catch (error) {
-      setActionError({ ...commandError(error), title });
+      setActionError(describeError(error, { fallback, title }));
       return false;
     } finally {
       setBusyRuleId(null);
@@ -170,8 +135,7 @@ export function useSettingsPersistence(
 
   function restoreDjiRule() {
     const djiRuleId =
-      viewSnapshot.backup_rules.find((rule: BackupRule) => rule.is_dji_preset)?.id ??
-      "dji-preset";
+      viewSnapshot.backup_rules.find((rule: BackupRule) => rule.is_dji_preset)?.id ?? "dji-preset";
     return mutateRule(djiRuleId, "DJI 기본 규칙을 복원하지 못했습니다", () =>
       actions.restoreDjiRule(),
     );

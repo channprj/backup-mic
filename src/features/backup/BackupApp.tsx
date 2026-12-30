@@ -1,10 +1,7 @@
-import { RefreshCwIcon } from "lucide-react";
-import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
-import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { backupClient } from "./client";
 import { BackupPopover } from "./BackupPopover";
-import { errorCopy } from "./format";
+import { SnapshotUnavailable } from "./FailureAlert";
 import { useBackupSnapshot } from "./useBackupSnapshot";
 
 export function BackupApp() {
@@ -12,38 +9,20 @@ export function BackupApp() {
 
   if (loading) {
     return (
-      <main className="app-shell loading-shell" aria-label="Backup Mic" aria-busy="true">
+      <main className="flex h-dvh flex-col gap-4 p-4" aria-label="Backup Mic" aria-busy="true">
         <h1 className="sr-only">Backup Mic</h1>
-        <div className="loading-brand">
-          <Skeleton className="brand-skeleton" />
-          <div>
-            <Skeleton className="title-skeleton" />
-            <Skeleton className="copy-skeleton" />
-          </div>
-        </div>
-        <Skeleton className="status-skeleton" />
-        <Skeleton className="channel-skeleton" />
-        <Skeleton className="channel-skeleton" />
+        <Skeleton className="h-8 w-40" />
+        <Skeleton className="h-36 w-full rounded-xl" />
+        <Skeleton className="h-28 w-full rounded-xl" />
       </main>
     );
   }
 
   if (!snapshot) {
-    const copy = errorCopy(errorCode ?? "snapshot_unavailable");
     return (
-      <main className="app-shell unavailable-shell" aria-label="Backup Mic">
-        <div className="unavailable-brand">
-          <h1>Backup Mic</h1>
-          <p>로컬 녹음 백업</p>
-        </div>
-        <Alert variant="destructive">
-          <AlertTitle>{copy.title}</AlertTitle>
-          <AlertDescription>{copy.detail}</AlertDescription>
-        </Alert>
-        <Button onClick={() => void refresh()}>
-          <RefreshCwIcon data-icon="inline-start" />
-          다시 불러오기
-        </Button>
+      <main className="flex h-dvh flex-col justify-center gap-4 p-4" aria-label="Backup Mic">
+        <h1 className="sr-only">Backup Mic</h1>
+        <SnapshotUnavailable errorCode={errorCode} onRetry={() => void refresh()} />
       </main>
     );
   }

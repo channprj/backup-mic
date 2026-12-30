@@ -6,7 +6,7 @@ import type { TranscriptionSnapshot } from "./contracts";
  * Rust accepts every whisper.cpp language code, so a stored code that is not listed here is
  * shown as an extra option rather than silently replaced.
  */
-export const languageChoices = [
+export const languageChoices: ReadonlyArray<{ value: string; label: string }> = [
   { value: "auto", label: "자동 감지" },
   { value: "ko", label: "한국어" },
   { value: "en", label: "영어" },
@@ -28,7 +28,7 @@ export const languageChoices = [
   { value: "nl", label: "네덜란드어" },
   { value: "pl", label: "폴란드어" },
   { value: "uk", label: "우크라이나어" },
-] as const;
+];
 
 /** Translation targets: the same languages, without automatic detection. */
 export const translationLanguageChoices = languageChoices.filter(
@@ -91,6 +91,9 @@ export const defaultWhisperOptions: TranscriptionSnapshot["whisper"] = {
 };
 
 export const defaultModelId = "medium";
+
+/** A multilingual model about a third the size of the default, suggested to save memory. */
+export const lightModelId = "large-v3-turbo-q5_0";
 
 /** One line describing what the queue is doing. */
 export function jobSummary(snapshot: TranscriptionSnapshot) {

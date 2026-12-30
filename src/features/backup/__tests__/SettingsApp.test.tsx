@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { describe, expect, it, vi } from "vitest";
 import packageManifest from "../../../../package.json";
@@ -59,7 +59,7 @@ describe("SettingsView", () => {
       revision: complete.revision + 1,
       destination_display: "/Volumes/Archive/Backup Mic",
     });
-    fireEvent.click(screen.getByRole("button", { name: "변경…" }));
+    fireEvent.click(screen.getByRole("button", { name: "백업 폴더 변경" }));
 
     expect(await screen.findByText("/Volumes/Archive/Backup Mic")).toBeInTheDocument();
     expect(screen.getByRole("status")).toHaveTextContent("백업 폴더가 변경되었습니다");
@@ -67,13 +67,13 @@ describe("SettingsView", () => {
 
   it("keeps the current path and never reports success after cancellation or failure", async () => {
     const { actions } = renderSettings();
-    fireEvent.click(screen.getByRole("button", { name: "변경…" }));
+    fireEvent.click(screen.getByRole("button", { name: "백업 폴더 변경" }));
     await waitFor(() => expect(actions.chooseDestination).toHaveBeenCalledOnce());
     expect(screen.getByText("~/Documents/Backup Mic")).toBeInTheDocument();
     expect(screen.queryByRole("status")).not.toBeInTheDocument();
 
     actions.chooseDestination.mockRejectedValueOnce({ message_code: "destination_invalid" });
-    fireEvent.click(screen.getByRole("button", { name: "변경…" }));
+    fireEvent.click(screen.getByRole("button", { name: "백업 폴더 변경" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("백업 폴더");
     expect(screen.getByText("~/Documents/Backup Mic")).toBeInTheDocument();
     expect(screen.queryByRole("status")).not.toBeInTheDocument();
@@ -184,8 +184,8 @@ describe("SettingsView", () => {
   it("describes the 128kbps backup-folder conversion and next-run behavior", () => {
     const { actions, unmount } = renderSettings();
     const switchControl = screen.getByRole("switch", { name: "WAV 백업 후 M4A로 변환" });
-    expect(switchControl.closest(".settings-row")).toHaveTextContent("AAC-LC 128kbps");
-    expect(switchControl.closest(".settings-row")).toHaveTextContent("백업 폴더");
+    expect(switchControl.closest('[data-slot="field"]')).toHaveTextContent("AAC-LC 128kbps");
+    expect(switchControl.closest('[data-slot="field"]')).toHaveTextContent("백업 폴더");
     unmount();
 
     render(<SettingsView snapshot={{ ...complete, setting_applies_next_run: true }} actions={actions} />);
@@ -213,6 +213,37 @@ describe("SettingsView", () => {
     await waitFor(() =>
       expect(screen.queryByRole("heading", { name: "녹음기 규칙 추가" })).not.toBeInTheDocument(),
     );
+  });
+
+  it("keeps the rule form open and explains a save Rust refused", async () => {
+    const { actions } = renderSettings();
+    actions.saveBackupRule.mockRejectedValueOnce({ message_code: "ledger_operation_failed" });
+    fireEvent.click(screen.getByRole("button", { name: "Zoom H1n 편집" }));
+    fireEvent.change(screen.getByLabelText("파일명 프리픽스"), { target: { value: "field-" } });
+    fireEvent.click(screen.getByRole("button", { name: "규칙 저장" }));
+
+    const dialog = within(screen.getByRole("dialog", { name: "녹음기 규칙 편집" }));
+    expect(await dialog.findByRole("alert")).toHaveTextContent("규칙을 저장하지 못했습니다");
+    expect(dialog.getByLabelText("파일명 프리픽스")).toHaveValue("field-");
+
+    fireEvent.click(dialog.getByRole("button", { name: "취소" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Zoom H1n 편집" }));
+    expect(screen.getByLabelText("파일명 프리픽스"), "an abandoned edit is gone").toHaveValue(
+      complete.backup_rules.find(({ name }) => name === "Zoom H1n")?.filename_prefix,
+    );
+  });
+
+  it("says originals stay put when conversion is off but automatic Trash is on", () => {
+    renderSettings({
+      ...complete,
+      settings: { ...complete.settings, automatic_trash: true, m4a_conversion: false },
+    });
+    expect(
+      screen.getByText("M4A 변환이 꺼져 있어 원본은 녹음기에 그대로 둡니다."),
+    ).toBeInTheDocument();
   });
 
   it("saves a chosen free space reserve and shows what the ledger returned", async () => {
@@ -291,21 +322,22 @@ describe("SettingsView", () => {
     ).toBeInTheDocument();
   });
 
-  it("switches between the backup and transcribe tabs without losing either", () => {
+  it("switches between the backup and transcribe tabs without losing either", async () => {
     renderSettings(complete, <p>전사 탭 내용</p>);
     const backupTab = screen.getByRole("tab", { name: "백업" });
     const transcriptionTab = screen.getByRole("tab", { name: "전사" });
     expect(backupTab).toHaveAttribute("aria-selected", "true");
     expect(screen.queryByText("전사 탭 내용")).not.toBeInTheDocument();
 
-    fireEvent.click(transcriptionTab);
+    fireEvent.mouseDown(transcriptionTab, { button: 0 });
     expect(transcriptionTab).toHaveAttribute("aria-selected", "true");
     expect(screen.getByRole("tabpanel", { name: "전사" })).toHaveTextContent("전사 탭 내용");
     expect(screen.queryByRole("switch", { name: "자동으로 백업" })).not.toBeInTheDocument();
 
+    transcriptionTab.focus();
     fireEvent.keyDown(transcriptionTab, { key: "ArrowLeft" });
+    await waitFor(() => expect(backupTab).toHaveFocus());
     expect(backupTab).toHaveAttribute("aria-selected", "true");
-    expect(backupTab).toHaveFocus();
     expect(screen.getByRole("switch", { name: "자동으로 백업" })).toBeInTheDocument();
     expect(
       screen.getByText("전사 탭 내용"),

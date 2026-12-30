@@ -1,16 +1,9 @@
-import { Separator } from "@/components/ui/separator";
 import type { BackupActions } from "./client";
 import type { AppSnapshot } from "./contracts";
+import { FailureAlert } from "./FailureAlert";
 import { isWaitingForDevice } from "./format";
 import { ActivityFeed, PopoverFooter, PopoverHeader } from "./PopoverChrome";
-import {
-  ActiveStatus,
-  ChannelRow,
-  FailureAlert,
-  FailureStatus,
-  SettledStatus,
-  StageSequence,
-} from "./PopoverStatus";
+import { ActiveStatus, FailureStatus, RecorderList, SettledStatus } from "./PopoverStatus";
 import { SetupFlow } from "./SetupFlow";
 import { TrashDialog } from "./TrashDialog";
 import { usePopoverActions } from "./usePopoverActions";
@@ -52,7 +45,7 @@ export function BackupPopover({ snapshot, actions }: BackupPopoverProps) {
   const openLogs = () => runQuietly("logs", actions.openLogs);
 
   return (
-    <main className="app-shell" aria-label="Backup Mic">
+    <main className="flex h-dvh flex-col" aria-label="Backup Mic">
       <PopoverHeader
         mountedCount={mountedCount}
         setupComplete={setupComplete}
@@ -63,47 +56,45 @@ export function BackupPopover({ snapshot, actions }: BackupPopoverProps) {
         onShowSettings={() => runQuietly("settings", actions.showSettings)}
       />
 
-      <Separator />
+      <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto overscroll-contain px-4 pt-0.5 pb-4">
+        {setupComplete ? (
+          <>
+            <section className="flex flex-col gap-3" aria-live="polite">
+              {active ? (
+                <ActiveStatus key={waitingForDevice ? "waiting" : "active"} snapshot={snapshot} />
+              ) : failed ? (
+                <FailureStatus snapshot={snapshot} busy={busy} onOpenLogs={openLogs} />
+              ) : (
+                <SettledStatus
+                  key={snapshot.phase}
+                  snapshot={snapshot}
+                  mountedCount={mountedCount}
+                />
+              )}
+              {actionError ? (
+                <FailureAlert
+                  failure={actionError}
+                  busy={busy}
+                  onOpenLogs={snapshot.current_log_available ? openLogs : undefined}
+                />
+              ) : null}
+            </section>
 
-      {setupComplete ? (
-        <>
-          <section className="status-section" aria-live="polite">
-            {active ? <ActiveStatus snapshot={snapshot} /> : null}
-            {!active && !failed ? (
-              <SettledStatus
-                snapshot={snapshot}
-                mountedCount={mountedCount}
-                onPrepare={prepare}
-                pending={pending}
-              />
-            ) : null}
-            {failed ? (
-              <FailureStatus snapshot={snapshot} busy={busy} onOpenLogs={openLogs} />
-            ) : null}
-            {!waitingForDevice ? <StageSequence snapshot={snapshot} /> : null}
-            {actionError ? (
-              <FailureAlert
-                failure={actionError}
-                logAvailable={snapshot.current_log_available}
-                busy={busy}
-                onOpenLogs={openLogs}
-              />
-            ) : null}
+            <RecorderList
+              snapshot={snapshot}
+              active={active}
+              pending={pending}
+              onPrepareTrash={prepare}
+            />
+
+            <ActivityFeed activity={snapshot.recent_activity} />
+          </>
+        ) : (
+          <section aria-label="초기 설정">
+            <SetupFlow snapshot={snapshot} actions={actions} busy={busy} />
           </section>
-
-          <section className="channel-section" aria-label="녹음기 상태">
-            {snapshot.sources.map((source) => (
-              <ChannelRow key={source.source_id} snapshot={source} active={active} />
-            ))}
-          </section>
-
-          <ActivityFeed activity={snapshot.recent_activity} />
-        </>
-      ) : (
-        <section className="setup-section" aria-label="초기 설정">
-          <SetupFlow snapshot={snapshot} actions={actions} busy={busy} />
-        </section>
-      )}
+        )}
+      </div>
 
       <PopoverFooter
         setupComplete={setupComplete}
@@ -122,7 +113,7 @@ export function BackupPopover({ snapshot, actions }: BackupPopoverProps) {
       <TrashDialog
         proposal={proposal}
         busy={pending === "confirm-trash"}
-        error={proposal ? actionError?.detail ?? null : null}
+        error={proposal ? (actionError?.detail ?? null) : null}
         onOpenChange={(open) => {
           if (!open) dismissProposal();
         }}

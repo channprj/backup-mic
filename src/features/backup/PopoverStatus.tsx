@@ -1,25 +1,36 @@
 import {
-  CheckCircle2Icon,
+  CheckIcon,
   CircleAlertIcon,
-  FileTextIcon,
+  CircleIcon,
+  MicIcon,
   ShieldCheckIcon,
   Trash2Icon,
   UsbIcon,
 } from "lucide-react";
-import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   Card,
+  CardAction,
   CardContent,
   CardDescription,
-  CardFooter,
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
+import {
+  Item,
+  ItemActions,
+  ItemContent,
+  ItemDescription,
+  ItemFooter,
+  ItemGroup,
+  ItemMedia,
+  ItemTitle,
+} from "@/components/ui/item";
 import { Progress } from "@/components/ui/progress";
 import { Spinner } from "@/components/ui/spinner";
+import { cn, enter } from "@/lib/utils";
 import type { AppSnapshot, SourceSnapshot } from "./contracts";
+import { FailureAlert } from "./FailureAlert";
 import {
   activeTitle,
   errorCopy,
@@ -27,53 +38,52 @@ import {
   formatCompactTime,
   isWaitingForDevice,
   retirementOutcomeLabel,
-  stageLabel,
 } from "./format";
-import type { ActionError } from "./usePopoverActions";
 
 export function ActiveStatus({ snapshot }: { snapshot: AppSnapshot }) {
   const progress = snapshot.overall_progress;
   const waitingForDevice = isWaitingForDevice(snapshot);
   const findingFiles = ["detecting", "scanning", "checking_capacity"].includes(snapshot.phase);
   return (
-    <Card className="status-card is-active">
+    <Card className={enter}>
       <CardHeader>
-        <div className="status-title-row">
-          <div>
-            <CardTitle>{activeTitle(snapshot)}</CardTitle>
-          </div>
-          <strong className="hero-percent">
-            {waitingForDevice ? "대기 중" : findingFiles ? "확인 중" : `${progress.percent}%`}
-          </strong>
-        </div>
+        <CardTitle className="text-base leading-snug">{activeTitle(snapshot)}</CardTitle>
+        <CardDescription>
+          {waitingForDevice
+            ? "녹음기를 연결하면 백업을 자동으로 시작합니다."
+            : "완료될 때까지 녹음기를 연결해 두세요"}
+        </CardDescription>
+        <CardAction
+          className={cn(
+            "font-semibold tabular-nums",
+            findingFiles ? "text-muted-foreground" : "text-2xl text-primary",
+          )}
+        >
+          {waitingForDevice ? "대기 중" : findingFiles ? "확인 중" : `${progress.percent}%`}
+        </CardAction>
       </CardHeader>
-      <CardContent>
-        <Progress
-          value={findingFiles ? undefined : progress.percent}
-          aria-label={
-            waitingForDevice
-              ? "녹음기 연결 대기 상태"
-              : findingFiles
-                ? "백업 파일 검색 상태"
-                : "전체 백업 진행률"
-          }
-          aria-valuenow={findingFiles ? undefined : progress.percent}
-        />
-        <div className="progress-meta">
-          {!waitingForDevice ? <span>{stageLabel(snapshot)}</span> : null}
-          {!findingFiles ? (
-            <span>
-              {progress.verified_files}/{progress.total_files}개 · {formatBytes(progress.copied_bytes)}
-            </span>
-          ) : null}
-        </div>
-      </CardContent>
-      <CardFooter>
-        <UsbIcon aria-hidden="true" />
-        {waitingForDevice
-          ? "녹음기를 연결하면 백업을 자동으로 시작합니다."
-          : "완료될 때까지 케이스를 연결해 두세요"}
-      </CardFooter>
+      {waitingForDevice ? null : (
+        <CardContent className="flex flex-col gap-3">
+          <div className="flex flex-col gap-2">
+            <Progress
+              value={findingFiles ? undefined : progress.percent}
+              aria-label={findingFiles ? "백업 파일 검색 상태" : "전체 백업 진행률"}
+            />
+            {findingFiles ? null : (
+              <div className="flex justify-between gap-3 text-xs text-muted-foreground tabular-nums">
+                <span>
+                  {progress.verified_files}/{progress.total_files}개 확인
+                </span>
+                <span>
+                  {formatBytes(progress.copied_bytes)} /{" "}
+                  {formatBytes(progress.bytes_requiring_copy)}
+                </span>
+              </div>
+            )}
+          </div>
+          <StageSequence snapshot={snapshot} />
+        </CardContent>
+      )}
     </Card>
   );
 }
@@ -87,58 +97,71 @@ const backupStages = [
   ["trash", "휴지통 이동"],
 ] as const;
 
+const conversionStages = new Set<string>(["conversion", "artifact_verification"]);
+const retirementStages = new Set<string>(["source_revalidation", "trash"]);
+
+/** The steps this run will take; steps the settings leave out are not listed. */
 export function StageSequence({ snapshot }: { snapshot: AppSnapshot }) {
   const visibleStage = snapshot.current_stage ?? snapshot.failure_stage;
-  const activeIndex = backupStages.findIndex(([stage]) => stage === visibleStage);
-  const backupComplete = ["completed_deletion_pending", "nothing_new"].includes(snapshot.phase);
+  const stages = backupStages.filter(
+    ([stage]) =>
+      (!conversionStages.has(stage) ||
+        snapshot.artifact_format === "m4a" ||
+        stage === visibleStage) &&
+      (!retirementStages.has(stage) ||
+        snapshot.retirement_mode === "automatic" ||
+        retirementStages.has(visibleStage ?? "")),
+  );
+  const activeIndex = stages.findIndex(([stage]) => stage === visibleStage);
   return (
-    <>
-      <ol className="stage-sequence" aria-label="백업 단계">
-        {backupStages.map(([stage, label], index) => {
-          const complete = backupComplete
-            ? stage !== "trash" || snapshot.retirement_mode === "automatic"
-            : activeIndex > index;
-          const failed = snapshot.failure_stage === stage;
-          return (
-            <li
-              key={stage}
-              className={
-                failed
-                  ? "is-failed"
-                  : activeIndex === index
-                    ? "is-current"
-                    : complete
-                      ? "is-complete"
-                      : undefined
-              }
-              aria-current={activeIndex === index ? "step" : undefined}
-            >
-              <span aria-hidden="true" />
-              {label}
-            </li>
-          );
-        })}
-      </ol>
-      {!snapshot.settings.m4a_conversion ? (
-        <p className="source-retention-note">외장 디스크 원본을 유지합니다</p>
-      ) : null}
-    </>
+    <ol className="flex flex-col gap-1.5" aria-label="백업 단계">
+      {stages.map(([stage, label], index) => {
+        const failed = snapshot.failure_stage === stage;
+        const current = activeIndex === index;
+        const complete = activeIndex > index;
+        return (
+          <li
+            key={stage}
+            className={cn(
+              "flex items-center gap-2 transition-colors duration-200",
+              failed
+                ? "font-medium text-destructive"
+                : current
+                  ? "font-medium"
+                  : "text-muted-foreground",
+            )}
+            aria-current={current ? "step" : undefined}
+          >
+            {failed ? (
+              <CircleAlertIcon className="size-4" aria-hidden="true" />
+            ) : current ? (
+              <Spinner className="text-primary" />
+            ) : complete ? (
+              <CheckIcon
+                className="size-4 text-success animate-in fade-in-0 zoom-in-50 duration-200"
+                aria-hidden="true"
+              />
+            ) : (
+              <CircleIcon className="size-4 scale-50 opacity-60" aria-hidden="true" />
+            )}
+            {label}
+          </li>
+        );
+      })}
+    </ol>
   );
 }
 
 export function SettledStatus({
   snapshot,
   mountedCount,
-  onPrepare,
-  pending,
 }: {
   snapshot: AppSnapshot;
   mountedCount: number;
-  onPrepare: (sourceId: string) => Promise<void>;
-  pending: string | null;
 }) {
   const complete = snapshot.phase === "completed_deletion_pending";
   const nothingNew = snapshot.phase === "nothing_new";
+  const verified = complete || nothingNew;
   const mountedIdle = snapshot.phase === "idle" && mountedCount > 0;
   const title = complete
     ? "백업 검증 완료"
@@ -152,64 +175,46 @@ export function SettledStatus({
     : nothingNew
       ? "기존 백업도 다시 검증했습니다"
       : mountedIdle
-        ? "다시 확인 및 백업을 눌러 새 녹음을 확인하세요"
-        : "케이스를 연결하면 자동으로 백업합니다";
-  const deletable = (complete || nothingNew) && !snapshot.error;
+        ? "지금 백업을 눌러 새 녹음을 확인하세요"
+        : "녹음기를 연결하면 자동으로 백업합니다";
+  const Icon = verified ? ShieldCheckIcon : UsbIcon;
   return (
-    <Card className="status-card is-settled">
+    <Card className={enter}>
       <CardHeader>
-        <div className="status-title-row">
-          <div>
-            <CardTitle>{title}</CardTitle>
-            <CardDescription>{description}</CardDescription>
-          </div>
-          {complete || nothingNew ? (
-            <CheckCircle2Icon className="verified-icon" aria-label="검증 완료" />
-          ) : (
-            <UsbIcon className="idle-icon" aria-hidden="true" />
+        <CardTitle className="text-base leading-snug">{title}</CardTitle>
+        <CardDescription>{description}</CardDescription>
+        <CardAction
+          className={cn(
+            "flex size-9 items-center justify-center rounded-full",
+            verified ? "bg-success/10 text-success" : "bg-muted text-muted-foreground",
           )}
-        </div>
+        >
+          <Icon className="size-5" aria-label={verified ? "검증 완료" : undefined} />
+        </CardAction>
       </CardHeader>
       <CardContent>
-        <div className="verified-summary">
-          <div>
-            <span>검증된 녹음</span>
-            <strong>{snapshot.overall_progress.verified_files}개</strong>
-          </div>
-          <div>
-            <span>백업 용량</span>
-            <strong>{formatBytes(snapshot.overall_progress.bytes_requiring_copy)}</strong>
-          </div>
-          <div>
-            <span>최근 완료</span>
-            <strong>{formatCompactTime(snapshot.last_success_at) ?? "—"}</strong>
-          </div>
-        </div>
+        <dl className="grid grid-cols-3 gap-3 border-t pt-3">
+          <Fact label="검증된 녹음" value={`${snapshot.overall_progress.verified_files}개`} />
+          <Fact
+            label="백업 용량"
+            value={formatBytes(snapshot.overall_progress.bytes_requiring_copy)}
+          />
+          <Fact label="최근 완료" value={formatCompactTime(snapshot.last_success_at) ?? "—"} />
+        </dl>
+        {snapshot.settings.m4a_conversion ? null : (
+          <p className="pt-3 text-xs text-muted-foreground">외장 디스크 원본을 유지합니다</p>
+        )}
       </CardContent>
-      {deletable ? (
-        <CardFooter className="trash-actions">
-          {snapshot.sources
-            .filter(({ deletion_ready }) => deletion_ready)
-            .map(({ source_id, volume_name }) => (
-              <Button
-                key={source_id}
-                variant="outline"
-                size="sm"
-                aria-label={`${volume_name} 휴지통으로 이동`}
-                disabled={pending !== null}
-                onClick={() => void onPrepare(source_id)}
-              >
-                {pending === `prepare-${source_id}` ? (
-                  <Spinner data-icon="inline-start" />
-                ) : (
-                  <Trash2Icon data-icon="inline-start" />
-                )}
-                {volume_name} 이동
-              </Button>
-            ))}
-        </CardFooter>
-      ) : null}
     </Card>
+  );
+}
+
+export function Fact({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="flex min-w-0 flex-col gap-0.5">
+      <dt className="text-xs text-muted-foreground">{label}</dt>
+      <dd className="font-semibold tabular-nums">{value}</dd>
+    </div>
   );
 }
 
@@ -224,91 +229,129 @@ export function FailureStatus({
 }) {
   const messageCode = snapshot.error?.message_code ?? snapshot.message_code;
   return (
-    <FailureAlert
-      failure={{ messageCode, ...errorCopy(messageCode) }}
-      logAvailable={snapshot.current_log_available}
-      busy={busy}
-      onOpenLogs={onOpenLogs}
-    />
+    <>
+      <FailureAlert
+        failure={{ messageCode, ...errorCopy(messageCode) }}
+        busy={busy}
+        onOpenLogs={snapshot.current_log_available ? onOpenLogs : undefined}
+      />
+      {snapshot.failure_stage ? (
+        <Card>
+          <CardContent>
+            <StageSequence snapshot={snapshot} />
+          </CardContent>
+        </Card>
+      ) : null}
+    </>
   );
 }
 
-export function FailureAlert({
-  failure,
-  logAvailable,
-  busy,
-  onOpenLogs,
+export function RecorderList({
+  snapshot,
+  active,
+  pending,
+  onPrepareTrash,
 }: {
-  failure: ActionError;
-  logAvailable: boolean;
-  busy: boolean;
-  onOpenLogs: () => void;
+  snapshot: AppSnapshot;
+  active: boolean;
+  pending: string | null;
+  onPrepareTrash: (sourceId: string) => Promise<void>;
 }) {
+  if (snapshot.sources.length === 0) return null;
+  const verified = ["completed_deletion_pending", "nothing_new"].includes(snapshot.phase);
+  const mounted = snapshot.sources.filter((source) => source.mounted).length;
   return (
-    <Alert variant="destructive">
-      <CircleAlertIcon aria-hidden="true" />
-      <AlertTitle>{failure.title}</AlertTitle>
-      <AlertDescription>
-        <p>{failure.detail}</p>
-        <p className="support-code">오류 코드: {failure.messageCode}</p>
-        {logAvailable ? (
+    <section aria-label="녹음기 상태">
+      <Card className="gap-0 py-0">
+        <ItemGroup className="divide-y">
+          {snapshot.sources.map((source) => (
+            <RecorderRow
+              key={source.source_id}
+              source={source}
+              active={active}
+              showProgress={active && mounted > 1}
+              pending={pending}
+              onPrepareTrash={
+                verified && !snapshot.error && source.deletion_ready ? onPrepareTrash : undefined
+              }
+            />
+          ))}
+        </ItemGroup>
+      </Card>
+    </section>
+  );
+}
+
+function RecorderRow({
+  source,
+  active,
+  showProgress,
+  pending,
+  onPrepareTrash,
+}: {
+  source: SourceSnapshot;
+  active: boolean;
+  /** With one recorder the overall bar already says it, so only several get a bar each. */
+  showProgress: boolean;
+  pending: string | null;
+  /** Given only while Rust says this recorder's originals may go to the Trash. */
+  onPrepareTrash?: (sourceId: string) => Promise<void>;
+}) {
+  const { progress, volume_name: name } = source;
+  const retirement = retirementOutcomeLabel(source.retirement_outcome);
+  const running = showProgress && source.mounted && progress.percent < 100;
+  const state = !source.mounted
+    ? "연결 안 됨"
+    : (retirement ??
+      (source.phase === "error" || source.phase === "partial_failure"
+        ? "확인 필요"
+        : progress.percent === 100
+          ? "검증 완료"
+          : active
+            ? `${progress.percent}%`
+            : "연결됨"));
+  return (
+    <Item role="listitem" size="sm">
+      <ItemMedia variant="icon" className={source.mounted ? undefined : "text-muted-foreground"}>
+        <MicIcon aria-hidden="true" />
+      </ItemMedia>
+      <ItemContent>
+        <ItemTitle>{name}</ItemTitle>
+        <ItemDescription className="tabular-nums">
+          {source.rule_name} · {state}
+        </ItemDescription>
+      </ItemContent>
+      <ItemActions>
+        {onPrepareTrash ? (
           <Button
             variant="outline"
             size="sm"
-            aria-label="오류 로그 열기"
-            disabled={busy}
-            onClick={onOpenLogs}
+            aria-label={`${name} 휴지통으로 이동`}
+            title="백업을 다시 검증한 뒤 원본을 휴지통으로 이동합니다"
+            disabled={pending !== null}
+            onClick={() => void onPrepareTrash(source.source_id)}
           >
-            <FileTextIcon data-icon="inline-start" />
-            로그 열기
+            {pending === `prepare-${source.source_id}` ? <Spinner /> : <Trash2Icon />}
+            원본 정리
           </Button>
-        ) : null}
-      </AlertDescription>
-    </Alert>
-  );
-}
-
-export function ChannelRow({
-  snapshot,
-  active,
-}: {
-  snapshot: AppSnapshot["sources"][number];
-  active: boolean;
-}) {
-  const retirement = retirementOutcomeLabel(snapshot.retirement_outcome);
-  const state = !snapshot.mounted
-    ? "연결 안 됨"
-    : retirement
-      ? retirement
-    : snapshot.phase === "error" || snapshot.phase === "partial_failure"
-      ? "확인 필요"
-      : snapshot.progress.percent === 100
-        ? "검증 완료"
-        : active
-          ? `${snapshot.progress.percent}%`
-          : "연결됨";
-  const sourceError = snapshot.error
-    ? errorCopy(snapshot.error.message_code)
-    : null;
-  return (
-    <div className="channel-row">
-      <div className="channel-label">
-        <Badge variant={snapshot.mounted ? "secondary" : "outline"}>{snapshot.volume_name}</Badge>
-        <span>{snapshot.rule_name} · {state}</span>
-      </div>
-      <Progress
-        value={snapshot.progress.percent}
-        aria-label={`${snapshot.volume_name} 백업 진행률`}
-        aria-valuenow={snapshot.progress.percent}
-      />
-      <span className="channel-count">
-        {snapshot.progress.verified_files}/{snapshot.progress.total_files}
-      </span>
-      {sourceError ? (
-        <span className="channel-error" role="alert">
-          {sourceError.title} · 오류 코드: {snapshot.error?.message_code}
-        </span>
+        ) : (
+          <span className="text-xs text-muted-foreground tabular-nums">
+            {progress.verified_files}/{progress.total_files}개
+          </span>
+        )}
+      </ItemActions>
+      {running ? (
+        <ItemFooter>
+          <Progress className="h-1" value={progress.percent} aria-label={`${name} 백업 진행률`} />
+        </ItemFooter>
       ) : null}
-    </div>
+      {source.error ? (
+        <ItemFooter>
+          <p className="text-xs text-destructive" role="alert">
+            {errorCopy(source.error.message_code).title} · 오류 코드: {source.error.message_code}
+          </p>
+        </ItemFooter>
+      ) : null}
+    </Item>
   );
 }

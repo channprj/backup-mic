@@ -115,7 +115,7 @@ describe("BackupPopover", () => {
 
     expect(screen.getByRole("heading", { name: "백업 폴더를 확인해 주세요" })).toBeInTheDocument();
     expect(screen.queryByRole("status", { name: /녹음기 연결됨/ })).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Settings…" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "설정" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "지금 백업" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "백업 폴더" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "로그 열기" })).not.toBeInTheDocument();
@@ -126,7 +126,7 @@ describe("BackupPopover", () => {
     renderPopover(manualIdle);
 
     expect(screen.getByText("녹음기 연결됨")).toBeInTheDocument();
-    expect(screen.getByText("다시 확인 및 백업을 눌러 새 녹음을 확인하세요")).toBeInTheDocument();
+    expect(screen.getByText("지금 백업을 눌러 새 녹음을 확인하세요")).toBeInTheDocument();
     expect(screen.queryByText("녹음기를 확인하는 중")).not.toBeInTheDocument();
   });
 
@@ -237,7 +237,9 @@ describe("BackupPopover", () => {
       phase: "idle",
       sources: [],
     });
-    expect(screen.getByRole("status", { name: "0개 녹음기 연결됨" })).toHaveTextContent("0개");
+    expect(screen.getByRole("status", { name: "0개 녹음기 연결됨" })).toHaveTextContent(
+      "연결된 녹음기 없음",
+    );
     expect(screen.queryByText("/2")).not.toBeInTheDocument();
     zero.unmount();
 
@@ -256,9 +258,8 @@ describe("BackupPopover", () => {
   it("shows accessible overall and per-recorder copy progress", () => {
     renderPopover(copying);
     expect(screen.getByText("WAV 파일을 복사하는 중")).toBeInTheDocument();
-    expect(
-      screen.getByText("WAV 파일을 백업 폴더로 복사하고 있습니다"),
-    ).toBeInTheDocument();
+    expect(screen.getByText("완료될 때까지 녹음기를 연결해 두세요")).toBeInTheDocument();
+    expect(screen.getByText("50 MB / 100 MB")).toBeInTheDocument();
     expect(screen.queryByText("원본은 그대로 유지됩니다")).not.toBeInTheDocument();
     expect(screen.getByRole("progressbar", { name: "전체 백업 진행률" })).toHaveAttribute(
       "aria-valuenow",
@@ -267,8 +268,34 @@ describe("BackupPopover", () => {
     expect(screen.getByText("MIC_TX")).toBeInTheDocument();
     expect(screen.getByRole("status", { name: "1개 녹음기 연결됨" })).toBeInTheDocument();
     expect(screen.getByLabelText("백업 단계")).toHaveTextContent(
-      "전체 WAV 복사WAV 검증128kbps M4A 변환전체 M4A 검증원본 재검증휴지통 이동",
+      /^전체 WAV 복사WAV 검증128kbps M4A 변환전체 M4A 검증$/,
     );
+    expect(screen.getByText("전체 WAV 복사")).toHaveAttribute("aria-current", "step");
+  });
+
+  it("lists only the steps the current settings will run", () => {
+    const { unmount } = renderPopover({ ...copying, retirement_mode: "automatic" });
+    expect(screen.getByLabelText("백업 단계")).toHaveTextContent(/원본 재검증휴지통 이동$/);
+    unmount();
+
+    renderPopover({ ...copying, artifact_format: "wav" });
+    expect(screen.getByLabelText("백업 단계")).toHaveTextContent(/^전체 WAV 복사WAV 검증$/);
+  });
+
+  it("gives each recorder its own bar only when several are being backed up", () => {
+    const { unmount } = renderPopover(copying);
+    expect(screen.getAllByRole("progressbar")).toHaveLength(1);
+    unmount();
+
+    renderPopover({
+      ...copying,
+      sources: [
+        copying.sources[0],
+        { ...copying.sources[0], source_id: "2nd", volume_name: "ZOOM_TEST" },
+      ],
+    });
+    expect(screen.getByRole("progressbar", { name: "MIC_TX 백업 진행률" })).toBeInTheDocument();
+    expect(screen.getByRole("progressbar", { name: "ZOOM_TEST 백업 진행률" })).toBeInTheDocument();
   });
 
   it("describes the scan as finding files that need backup", () => {
@@ -279,9 +306,6 @@ describe("BackupPopover", () => {
     });
 
     expect(screen.getByText("백업할 파일을 찾는 중")).toBeInTheDocument();
-    expect(
-      screen.getByText("연결된 녹음기에서 백업할 WAV 파일을 확인하고 있습니다"),
-    ).toBeInTheDocument();
     expect(screen.getByText("확인 중")).toBeInTheDocument();
     expect(screen.getByRole("progressbar", { name: "백업 파일 검색 상태" })).not.toHaveAttribute(
       "aria-valuenow",
@@ -306,9 +330,7 @@ describe("BackupPopover", () => {
     expect(
       screen.getByText("녹음기를 연결하면 백업을 자동으로 시작합니다."),
     ).toBeInTheDocument();
-    expect(screen.getByRole("progressbar", { name: "녹음기 연결 대기 상태" })).not.toHaveAttribute(
-      "aria-valuenow",
-    );
+    expect(screen.queryByRole("progressbar")).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "백업 취소" })).toBeEnabled();
     expect(screen.queryByLabelText("백업 단계")).not.toBeInTheDocument();
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
@@ -377,9 +399,9 @@ describe("BackupPopover", () => {
     expect(screen.getByText(/Zoom H1n · 검증 완료/)).toBeInTheDocument();
   });
 
-  it("opens Settings and the current log through narrow commands", async () => {
+  it("opens the settings window and the current log through narrow commands", async () => {
     const { actions } = renderPopover();
-    fireEvent.click(screen.getByRole("button", { name: "Settings…" }));
+    fireEvent.click(screen.getByRole("button", { name: "설정" }));
     await waitFor(() => expect(actions.showSettings).toHaveBeenCalledOnce());
     await waitFor(() => expect(screen.getByRole("button", { name: "로그 열기" })).toBeEnabled());
     fireEvent.click(screen.getByRole("button", { name: "로그 열기" }));

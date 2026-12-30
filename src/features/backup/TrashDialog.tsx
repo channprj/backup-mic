@@ -1,4 +1,5 @@
-import { ShieldCheckIcon, Trash2Icon } from "lucide-react";
+import { useState } from "react";
+import { CircleAlertIcon, Trash2Icon } from "lucide-react";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -11,8 +12,10 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Spinner } from "@/components/ui/spinner";
+import { enter } from "@/lib/utils";
 import type { TrashProposalSummary } from "./contracts";
 import { formatBytes } from "./format";
+import { Fact } from "./PopoverStatus";
 
 interface TrashDialogProps {
   proposal: TrashProposalSummary | null;
@@ -22,61 +25,48 @@ interface TrashDialogProps {
   onConfirm: (proposalId: string) => Promise<void>;
 }
 
-export function TrashDialog({
-  proposal,
-  busy,
-  error,
-  onOpenChange,
-  onConfirm,
-}: TrashDialogProps) {
+export function TrashDialog({ proposal, busy, error, onOpenChange, onConfirm }: TrashDialogProps) {
+  // The dialog fades out after the proposal is gone, and it keeps its text while it does.
+  const [shown, setShown] = useState(proposal);
+  if (proposal && proposal !== shown) setShown(proposal);
+
   return (
     <AlertDialog open={proposal !== null} onOpenChange={onOpenChange}>
-      <AlertDialogContent className="trash-dialog">
+      <AlertDialogContent>
         <AlertDialogHeader>
-          <div className="dialog-kicker">
-            <ShieldCheckIcon aria-hidden="true" />
-            이동 직전 다시 검증합니다
-          </div>
-          <AlertDialogTitle>
-            {proposal?.source_label} 원본을 휴지통으로 이동할까요?
-          </AlertDialogTitle>
+          <AlertDialogTitle>{shown?.source_label} 원본을 휴지통으로 이동할까요?</AlertDialogTitle>
           <AlertDialogDescription>
-            녹음기와 백업 결과 전체가 그대로인지 다시 검사합니다. 하나라도 달라지면 이동하지
-            않으며, 휴지통이 비워지기 전에는 복구할 수 있습니다.
+            이동하기 직전에 녹음기와 백업 결과 전체가 그대로인지 다시 검사합니다. 하나라도 달라지면
+            이동하지 않으며, 휴지통이 비워지기 전에는 복구할 수 있습니다.
           </AlertDialogDescription>
         </AlertDialogHeader>
-        {proposal ? (
-          <dl className="proposal-summary" aria-label="휴지통 이동 대상">
-            <div>
-              <dt>세션</dt>
-              <dd>{proposal.session_count}개 세션</dd>
-            </div>
-            <div>
-              <dt>녹음</dt>
-              <dd>{proposal.file_count}개 파일</dd>
-            </div>
-            <div>
-              <dt>원본 용량</dt>
-              <dd>{formatBytes(proposal.byte_count)}</dd>
-            </div>
+        {shown ? (
+          <dl
+            className="grid grid-cols-3 gap-3 rounded-lg bg-foreground/5 px-3.5 py-3"
+            aria-label="휴지통 이동 대상"
+          >
+            <Fact label="세션" value={`${shown.session_count}개 세션`} />
+            <Fact label="녹음" value={`${shown.file_count}개 파일`} />
+            <Fact label="원본 용량" value={formatBytes(shown.byte_count)} />
           </dl>
         ) : null}
         {error ? (
-          <Alert variant="destructive">
-            <AlertDescription>{error}</AlertDescription>
+          <Alert variant="destructive" className={enter}>
+            <CircleAlertIcon aria-hidden="true" />
+            <AlertDescription className="text-foreground">{error}</AlertDescription>
           </Alert>
         ) : null}
         <AlertDialogFooter>
           <AlertDialogCancel disabled={busy}>원본 유지</AlertDialogCancel>
           <AlertDialogAction
-            className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+            variant="destructive"
             disabled={busy || !proposal}
             onClick={(event) => {
               event.preventDefault();
               if (proposal) void onConfirm(proposal.proposal_id);
             }}
           >
-            {busy ? <Spinner data-icon="inline-start" /> : <Trash2Icon data-icon="inline-start" />}
+            {busy ? <Spinner /> : <Trash2Icon />}
             검증 후 휴지통으로 이동
           </AlertDialogAction>
         </AlertDialogFooter>

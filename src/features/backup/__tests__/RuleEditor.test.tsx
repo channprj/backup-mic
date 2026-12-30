@@ -29,6 +29,7 @@ function renderEditor() {
   });
   render(
     <RuleEditor
+      open
       rule={null}
       artifactFormat="m4a"
       connectedVolumeNames={["ZOOM_TEST"]}
@@ -84,6 +85,7 @@ describe("RuleEditor", () => {
     const onSave = vi.fn().mockResolvedValue(undefined);
     render(
       <RuleEditor
+      open
         rule={lockedDjiRule}
         artifactFormat="m4a"
         connectedVolumeNames={[]}
@@ -173,6 +175,7 @@ describe("RuleEditor", () => {
   it("shows a profile-aware DJI source and WAV result", () => {
     render(
       <RuleEditor
+      open
         rule={lockedDjiRule}
         artifactFormat="wav"
         connectedVolumeNames={[]}

@@ -1,6 +1,5 @@
 import { useEffect, useState } from "react";
-import { errorCopy } from "../backup/format";
-import type { ActionError } from "../backup/useSettingsPersistence";
+import { describeError, type ActionError } from "../backup/format";
 import type { TranscriptionActions } from "./client";
 import type {
   DictionaryEntry,
@@ -32,14 +31,6 @@ type EditableFields = Pick<
   | "translation"
 >;
 
-function commandError(error: unknown, title: string): ActionError {
-  const messageCode =
-    typeof error === "object" && error !== null && "message_code" in error
-      ? String(error.message_code)
-      : "setting_save_failed";
-  return { messageCode, ...errorCopy(messageCode), title };
-}
-
 /**
  * Owns the transcribe tab's view of Rust state and every write it can make.
  *
@@ -56,9 +47,7 @@ export function useTranscriptionPersistence(
   const [actionError, setActionError] = useState<ActionError | null>(null);
 
   useEffect(() => {
-    setView((current) =>
-      snapshot.revision > current.revision ? snapshot : current,
-    );
+    setView((current) => (snapshot.revision > current.revision ? snapshot : current));
   }, [snapshot]);
 
   function markPending(key: PendingKey, value: boolean) {
@@ -87,21 +76,17 @@ export function useTranscriptionPersistence(
     try {
       const persisted = await operation();
       if (persisted) {
-        setView((current) =>
-          persisted.revision < current.revision ? current : persisted,
-        );
+        setView((current) => (persisted.revision < current.revision ? current : persisted));
       }
     } catch (error) {
       if (patch) setView((current) => ({ ...current, ...previous }));
-      setActionError(commandError(error, title));
+      setActionError(describeError(error, { fallback: "setting_save_failed", title }));
     } finally {
       markPending(key, false);
     }
   }
 
-  function optionsWith(
-    change: Partial<TranscriptionOptions>,
-  ): TranscriptionOptions {
+  function optionsWith(change: Partial<TranscriptionOptions>): TranscriptionOptions {
     return {
       include_existing_recordings: view.include_existing_recordings,
       formats: view.formats,
@@ -114,6 +99,7 @@ export function useTranscriptionPersistence(
     view,
     pending,
     actionError,
+    clearError: () => setActionError(null),
     setEnabled: (enabled: boolean) =>
       run(
         "enabled",
@@ -131,10 +117,7 @@ export function useTranscriptionPersistence(
       );
     },
     /** Resolves to whether Rust accepted the dictionary, so an editor knows to close. */
-    saveDictionary: async (
-      enabled: boolean,
-      entries: DictionaryEntry[],
-    ): Promise<boolean> => {
+    saveDictionary: async (enabled: boolean, entries: DictionaryEntry[]): Promise<boolean> => {
       let saved = false;
       await run(
         "dictionary",
@@ -159,13 +142,9 @@ export function useTranscriptionPersistence(
         { translation },
       ),
     selectModel: (modelId: string) =>
-      run("model", "모델을 선택하지 못했습니다", () =>
-        actions.selectWhisperModel(modelId),
-      ),
+      run("model", "모델을 선택하지 못했습니다", () => actions.selectWhisperModel(modelId)),
     chooseCustomModel: () =>
-      run("model", "모델 파일을 선택하지 못했습니다", () =>
-        actions.chooseCustomWhisperModel(),
-      ),
+      run("model", "모델 파일을 선택하지 못했습니다", () => actions.chooseCustomWhisperModel()),
     chooseFolder: (folder: "output" | "models") =>
       run(`${folder}_folder`, "폴더를 변경하지 못했습니다", () =>
         actions.chooseTranscriptionFolder(folder),
@@ -183,14 +162,9 @@ export function useTranscriptionPersistence(
         actions.downloadWhisperModel(modelId),
       ),
     cancelDownload: () =>
-      run("download", "다운로드를 중단하지 못했습니다", () =>
-        actions.cancelWhisperModelDownload(),
-      ),
-    transcribeNow: () =>
-      run("queue", "전사를 시작하지 못했습니다", () => actions.transcribeNow()),
+      run("download", "다운로드를 중단하지 못했습니다", () => actions.cancelWhisperModelDownload()),
+    transcribeNow: () => run("queue", "전사를 시작하지 못했습니다", () => actions.transcribeNow()),
     cancelTranscription: () =>
-      run("queue", "전사를 중단하지 못했습니다", () =>
-        actions.cancelTranscription(),
-      ),
+      run("queue", "전사를 중단하지 못했습니다", () => actions.cancelTranscription()),
   };
 }

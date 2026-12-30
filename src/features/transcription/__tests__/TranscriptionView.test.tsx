@@ -101,7 +101,7 @@ describe("TranscriptionView", () => {
     expect(
       screen.getByRole("radio", { name: "Medium (기본값)" }),
     ).toBeChecked();
-    expect(screen.getByText("다운로드 필요")).toBeInTheDocument();
+    expect(screen.getByText(/다운로드 필요$/)).toBeInTheDocument();
     expect(
       screen.getByText("~/Documents/Backup Mic Transcripts"),
     ).toBeInTheDocument();
@@ -112,6 +112,11 @@ describe("TranscriptionView", () => {
 
   it("selects another catalog model", () => {
     const { actions } = renderView();
+    expect(
+      screen.queryByRole("radio", { name: "Large v3 Turbo" }),
+      "sizes nobody asked for stay folded",
+    ).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /^다른 모델 \d+개 보기$/ }));
     fireEvent.click(screen.getByRole("radio", { name: "Large v3 Turbo" }));
     expect(actions.selectWhisperModel).toHaveBeenCalledWith("large-v3-turbo");
   });
@@ -171,6 +176,7 @@ describe("TranscriptionView", () => {
 
   it("saves a typed number only when it is in range", async () => {
     const { actions } = renderView();
+    fireEvent.click(screen.getByRole("button", { name: "고급 옵션" }));
     const temperature = screen.getByRole("spinbutton", { name: "온도" });
 
     fireEvent.focus(temperature);
@@ -263,9 +269,7 @@ describe("TranscriptionView", () => {
     });
     fireEvent.click(screen.getByRole("button", { name: "적용" }));
     expect(
-      within(screen.getByRole("group", { name: "사전 텍스트 편집" })).getByRole(
-        "alert",
-      ),
+      within(screen.getByRole("dialog", { name: "사전 텍스트 편집" })).getByRole("alert"),
     ).toHaveTextContent("2번째 줄: 정식 표기가 비어 있습니다");
     expect(actions.saveTranscriptionDictionary).not.toHaveBeenCalled();
 
@@ -301,10 +305,9 @@ describe("TranscriptionView", () => {
       target: { value: "WakeNote" },
     });
     fireEvent.click(screen.getByRole("button", { name: "저장" }));
-    expect(await screen.findByRole("alert")).toHaveTextContent(
-      "사전을 저장하지 못했습니다",
-    );
-    expect(screen.getByRole("textbox", { name: "정식 표기" })).toHaveValue(
+    const dialog = within(screen.getByRole("dialog", { name: "사전 단어 추가" }));
+    expect(await dialog.findByRole("alert")).toHaveTextContent("사전을 저장하지 못했습니다");
+    expect(dialog.getByRole("textbox", { name: "정식 표기" })).toHaveValue(
       "WakeNote",
     );
   });
@@ -394,6 +397,7 @@ describe("TranscriptionView", () => {
       "녹음을 전사용으로 읽지 못했습니다",
     );
 
+    fireEvent.click(screen.getByRole("button", { name: /^다른 모델/ }));
     expect(
       screen.getByRole("button", { name: "Large v3 다운로드" }),
       "one download runs at a time",

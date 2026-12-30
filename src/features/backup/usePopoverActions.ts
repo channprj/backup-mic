@@ -1,22 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { BackupActions } from "./client";
 import type { AppSnapshot, TrashProposalSummary } from "./contracts";
-import { errorCopy } from "./format";
-
-export interface ActionError {
-  messageCode: string;
-  title: string;
-  detail: string;
-}
-
-function commandError(error: unknown): ActionError {
-  if (typeof error === "object" && error !== null && "message_code" in error) {
-    const messageCode = String(error.message_code);
-    return { messageCode, ...errorCopy(messageCode) };
-  }
-  const messageCode = "operation_failed";
-  return { messageCode, ...errorCopy(messageCode) };
-}
+import { describeError, type ActionError } from "./format";
 
 function isEditableTarget(target: EventTarget | null) {
   return (
@@ -81,7 +66,7 @@ export function usePopoverActions({
     try {
       await operation();
     } catch (error) {
-      setActionError(commandError(error));
+      setActionError(describeError(error));
       throw error;
     } finally {
       pendingRef.current = null;

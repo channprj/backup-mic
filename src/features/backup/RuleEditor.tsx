@@ -1,26 +1,40 @@
-import { useEffect, useId, useMemo, useState } from "react";
-import { PlusIcon, TestTube2Icon, Trash2Icon } from "lucide-react";
+import { useId, useMemo, useState, type ComponentProps } from "react";
+import { ArrowDownIcon, CircleAlertIcon, PlusIcon, Trash2Icon, UsbIcon } from "lucide-react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
+import {
+  Field,
+  FieldContent,
+  FieldDescription,
+  FieldError,
+  FieldLabel,
+  FieldLegend,
+  FieldSet,
+} from "@/components/ui/field";
+import { Input } from "@/components/ui/input";
+import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select";
 import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
+import { enter } from "@/lib/utils";
 import type { BackupRule, BackupRuleDraft, RuleTestResult } from "./contracts";
+import { EditorDialog } from "./EditorDialog";
+import type { ActionError } from "./format";
 
 export interface RuleEditorProps {
+  open: boolean;
   rule: BackupRule | null;
   initialDraft?: BackupRuleDraft;
   artifactFormat: "wav" | "m4a";
   connectedVolumeNames: string[];
   busy: boolean;
+  /** Why the last save failed. */
+  failure?: ActionError | null;
   onCancel: () => void;
   onSave: (draft: BackupRuleDraft) => Promise<void>;
   onTest: (draft: BackupRuleDraft) => Promise<RuleTestResult>;
 }
 
-type PatternKey =
-  | "required_path_globs"
-  | "backup_file_globs"
-  | "session_directory_globs";
+type PatternKey = "required_path_globs" | "backup_file_globs" | "session_directory_globs";
 
 const patternLabels: Record<PatternKey, string> = {
   required_path_globs: "필수 경로 glob",
@@ -84,9 +98,7 @@ export function formatRulePreview(
   const day = pad2(date.getDate());
   const yymmdd = `${year.slice(-2)}${month}${day}`;
   const yyyymmdd = `${year}${month}${day}`;
-  const source = djiProfile
-    ? `TX01_MIC001_${yyyymmdd}_120000.WAV`
-    : "ZOOM0001.WAV";
+  const source = djiProfile ? `TX01_MIC001_${yyyymmdd}_120000.WAV` : "ZOOM0001.WAV";
   const sourceStem = djiProfile ? `T01_MIC001_${yyyymmdd}_120000` : "ZOOM0001";
   const folders = {
     year_month_day: `${year}/${month}/${day}`,
@@ -117,17 +129,12 @@ function componentError(value: string, required: boolean) {
   if (value.trim().length === 0) return "공백만 입력할 수 없습니다";
   if (Array.from(value).length > 64) return "64자 이하로 입력해 주세요";
   if (value.startsWith(".")) return "점으로 시작할 수 없습니다";
-  if (/[\\/\0-\x1f\x7f]/u.test(value))
-    return "경로 구분자는 사용할 수 없습니다";
+  if (/[\\/\0-\x1f\x7f]/u.test(value)) return "경로 구분자는 사용할 수 없습니다";
   return null;
 }
 
 function validGlob(value: string) {
-  if (
-    value.trim().length === 0 ||
-    Array.from(value).length > 256 ||
-    /[\0-\x1f\x7f]/u.test(value)
-  ) {
+  if (value.trim().length === 0 || Array.from(value).length > 256 || /[\0-\x1f\x7f]/u.test(value)) {
     return false;
   }
   const stack: string[] = [];
@@ -167,8 +174,7 @@ function validateDraft(draft: BackupRuleDraft) {
   }
   for (const key of Object.keys(patternLabels) as PatternKey[]) {
     const patterns = draft[key];
-    if (patterns.length > 32)
-      errors[key] = "패턴은 종류별로 32개까지 추가할 수 있습니다";
+    if (patterns.length > 32) errors[key] = "패턴은 종류별로 32개까지 추가할 수 있습니다";
     if (key === "backup_file_globs" && patterns.length === 0) {
       errors[key] = "백업 파일 glob을 하나 이상 추가해 주세요";
     } else if (patterns.some((pattern) => !validGlob(pattern))) {
@@ -178,12 +184,18 @@ function validateDraft(draft: BackupRuleDraft) {
   return errors;
 }
 
+/**
+ * The form for one recorder rule. It reads `rule` and `initialDraft` once, so the caller gives
+ * each editing session its own `key`.
+ */
 export function RuleEditor({
+  open,
   rule,
   initialDraft,
   artifactFormat,
   connectedVolumeNames,
   busy,
+  failure,
   onCancel,
   onSave,
   onTest,
@@ -193,45 +205,24 @@ export function RuleEditor({
   const [testResult, setTestResult] = useState<RuleTestResult | null>(null);
   const [testError, setTestError] = useState(false);
   const [testing, setTesting] = useState(false);
-  const volumeListId = useId();
-
-  useEffect(() => {
-    setDraft(initialValue(rule, initialDraft));
-    setErrors({});
-    setTestResult(null);
-    setTestError(false);
-  }, [initialDraft, rule]);
+  const formId = useId();
+  const volumeListId = `${formId}-volumes`;
 
   const preview = useMemo(
-    () =>
-      formatRulePreview(draft, Boolean(rule?.is_dji_preset), artifactFormat),
+    () => formatRulePreview(draft, Boolean(rule?.is_dji_preset), artifactFormat),
     [artifactFormat, draft, rule?.is_dji_preset],
   );
 
-  function updateText(
-    key:
-      | "name"
-      | "archive_directory_name"
-      | "volume_name_glob"
-      | "filename_prefix"
-      | "filename_suffix",
-    value: string,
-  ) {
-    setDraft((current) => {
-      if (key === "name") {
-        const syncArchive =
-          (current.archive_directory_name.length === 0 ||
-            current.archive_directory_name === current.name);
-        return {
-          ...current,
-          name: value,
-          archive_directory_name: syncArchive
-            ? value
-            : current.archive_directory_name,
-        };
-      }
-      return { ...current, [key]: value };
-    });
+  function updateName(name: string) {
+    setDraft((current) => ({
+      ...current,
+      name,
+      // The folder follows the name until the user gives it one of its own.
+      archive_directory_name:
+        current.archive_directory_name === "" || current.archive_directory_name === current.name
+          ? name
+          : current.archive_directory_name,
+    }));
   }
 
   function updatePattern(key: PatternKey, index: number, value: string) {
@@ -245,9 +236,7 @@ export function RuleEditor({
 
   function addPattern(key: PatternKey) {
     setDraft((current) =>
-      current[key].length >= 32
-        ? current
-        : { ...current, [key]: [...current[key], ""] },
+      current[key].length >= 32 ? current : { ...current, [key]: [...current[key], ""] },
     );
   }
 
@@ -279,260 +268,210 @@ export function RuleEditor({
     }
   }
 
-  async function save() {
+  function save() {
     const valid = validatedDraft();
-    if (!valid || busy) return;
-    await onSave(valid);
+    if (valid && !busy) void onSave(valid);
   }
 
-  return (
-    <section className="rule-editor" aria-labelledby="rule-editor-title">
-      <div className="rule-editor-heading">
-        <div>
-          <h3 id="rule-editor-title">
-            {rule ? "녹음기 규칙 편집" : "녹음기 규칙 추가"}
-          </h3>
-          <p>볼륨과 파일을 찾는 glob 규칙을 직접 입력합니다.</p>
-        </div>
-        <label className="rule-enabled">
-          <span>사용</span>
-          <Switch
-            aria-label="규칙 사용"
-            checked={draft.enabled}
-            disabled={busy}
-            onCheckedChange={(enabled) =>
-              setDraft((current) => ({ ...current, enabled }))
-            }
-          />
-        </label>
-      </div>
+  const text = (
+    key:
+      | "name"
+      | "archive_directory_name"
+      | "volume_name_glob"
+      | "filename_prefix"
+      | "filename_suffix",
+  ) => ({
+    id: `${formId}-${key}`,
+    value: draft[key],
+    error: errors[key],
+    disabled: busy,
+    onChange: (value: string) =>
+      key === "name" ? updateName(value) : setDraft((current) => ({ ...current, [key]: value })),
+  });
 
-      <div className="rule-editor-grid">
-        <RuleInput
-          label="규칙 이름"
-          value={draft.name}
-          error={errors.name}
-          disabled={busy}
-          onChange={(value) => updateText("name", value)}
-        />
-        <RuleInput
-          label="보관 폴더 이름"
-          value={draft.archive_directory_name}
-          error={errors.archive_directory_name}
-          disabled={busy}
-          hint={
-            rule?.archive_directory_locked
-              ? "보관 폴더나 날짜 구조를 바꾸면 검증된 기존 파일도 다음 백업 전에 새 구조로 안전하게 정리됩니다."
-              : undefined
-          }
-          onChange={(value) => updateText("archive_directory_name", value)}
-        />
-        <label className="rule-input">
-          <span>날짜 폴더 구조</span>
-          <select
-            aria-label="날짜 폴더 구조"
-            value={draft.date_folder_layout}
-            disabled={busy}
-            onChange={(event) => {
-              const layout = event.currentTarget
-                .value as BackupRuleDraft["date_folder_layout"];
-              setDraft((current) => ({
-                ...current,
-                date_folder_layout: layout,
-              }));
-            }}
-          >
-            {dateFolderLayouts.map(({ value, label }) => (
-              <option key={value} value={value}>
-                {label}
-              </option>
-            ))}
-          </select>
-        </label>
-        <RuleInput
-          label="볼륨 이름 glob"
-          value={draft.volume_name_glob}
-          error={errors.volume_name_glob}
-          disabled={busy}
-          list={volumeListId}
-          onChange={(value) => updateText("volume_name_glob", value)}
-        />
+  const notice = testResult ? (
+    <Alert className={enter}>
+      <UsbIcon aria-hidden="true" />
+      <AlertTitle>연결된 디스크 테스트 결과</AlertTitle>
+      <AlertDescription>
+        {testResult.matched_volumes.length > 0 ? (
+          <p>
+            {testResult.matched_volumes.join(", ")} · {testResult.matched_file_count}개 파일
+          </p>
+        ) : (
+          <p>현재 일치하는 녹음기가 없습니다.</p>
+        )}
+        {testResult.conflict_rule_names.length > 0 ? (
+          <p>충돌 규칙: {testResult.conflict_rule_names.join(", ")}</p>
+        ) : null}
+      </AlertDescription>
+    </Alert>
+  ) : testError ? (
+    <Alert variant="destructive" className={enter}>
+      <CircleAlertIcon aria-hidden="true" />
+      <AlertTitle>규칙을 테스트하지 못했습니다</AlertTitle>
+      <AlertDescription className="text-foreground">
+        입력한 규칙을 확인한 뒤 다시 시도해 주세요.
+      </AlertDescription>
+    </Alert>
+  ) : null;
+
+  return (
+    <EditorDialog
+      open={open}
+      title={rule ? "녹음기 규칙 편집" : "녹음기 규칙 추가"}
+      description="볼륨과 파일을 찾는 glob 규칙을 직접 입력합니다."
+      busy={busy}
+      notice={notice}
+      failure={failure}
+      submitLabel="규칙 저장"
+      submitDisabled={testing}
+      extraAction={
+        <Button
+          type="button"
+          variant="ghost"
+          disabled={busy || testing}
+          onClick={() => void runTest()}
+        >
+          {testing ? <Spinner /> : <UsbIcon />}
+          연결된 디스크에서 테스트
+        </Button>
+      }
+      onClose={onCancel}
+      onSubmit={save}
+    >
+      <div className="grid grid-cols-2 items-start gap-x-4 gap-y-5">
+        <TextField label="규칙 이름" {...text("name")} />
+        <TextField label="볼륨 이름 glob" list={volumeListId} {...text("volume_name_glob")} />
         <datalist id={volumeListId}>
           {connectedVolumeNames.map((name) => (
             <option key={name} value={name} />
           ))}
         </datalist>
-        <RuleInput
-          label="파일명 프리픽스"
-          value={draft.filename_prefix}
-          error={errors.filename_prefix}
-          disabled={busy}
-          onChange={(value) => updateText("filename_prefix", value)}
-        />
-        <RuleInput
-          label="파일명 서픽스"
-          value={draft.filename_suffix}
-          error={errors.filename_suffix}
-          disabled={busy}
-          onChange={(value) => updateText("filename_suffix", value)}
-        />
+        <TextField label="보관 폴더 이름" {...text("archive_directory_name")} />
+        <Field className="gap-1.5">
+          <FieldLabel htmlFor={`${formId}-layout`}>날짜 폴더 구조</FieldLabel>
+          <NativeSelect
+            id={`${formId}-layout`}
+            className="w-full"
+            value={draft.date_folder_layout}
+            disabled={busy}
+            onChange={(event) => {
+              const layout = event.currentTarget.value as BackupRuleDraft["date_folder_layout"];
+              setDraft((current) => ({ ...current, date_folder_layout: layout }));
+            }}
+          >
+            {dateFolderLayouts.map(({ value, label }) => (
+              <NativeSelectOption key={value} value={value}>
+                {label}
+              </NativeSelectOption>
+            ))}
+          </NativeSelect>
+        </Field>
+        {rule?.archive_directory_locked ? (
+          <FieldDescription className="col-span-2 -mt-2">
+            보관 폴더나 날짜 구조를 바꾸면 검증된 기존 파일도 다음 백업 전에 새 구조로 안전하게
+            정리됩니다.
+          </FieldDescription>
+        ) : null}
+        <TextField label="파일명 프리픽스" {...text("filename_prefix")} />
+        <TextField label="파일명 서픽스" {...text("filename_suffix")} />
+      </div>
+
+      <div
+        className="flex flex-col gap-1 rounded-lg bg-foreground/5 px-3.5 py-3"
+        aria-live="polite"
+      >
+        <span className="text-xs text-muted-foreground">파일 경로 미리보기</span>
+        <code className="text-xs">{preview.source}</code>
+        <ArrowDownIcon className="size-3.5 text-muted-foreground" aria-hidden="true" />
+        <code className="text-xs font-medium">{preview.result}</code>
       </div>
 
       {(Object.keys(patternLabels) as PatternKey[]).map((key) => (
-        <fieldset className="rule-pattern-group" key={key}>
-          <legend>{patternLabels[key]}</legend>
+        <FieldSet key={key} className="gap-2">
+          <FieldLegend variant="label" className="mb-2">
+            {patternLabels[key]}
+          </FieldLegend>
           {draft[key].map((pattern, index) => (
-            <div className="rule-pattern-row" key={`${key}-${index}`}>
-              <label>
-                <span className="sr-only">
-                  {patternLabels[key]} {index + 1}
-                </span>
-                <input
-                  aria-label={`${patternLabels[key]} ${index + 1}`}
-                  value={pattern}
-                  disabled={busy}
-                  aria-invalid={Boolean(errors[key])}
-                  onChange={(event) =>
-                    updatePattern(key, index, event.currentTarget.value)
-                  }
-                />
-              </label>
+            <div className="flex items-center gap-1.5" key={`${key}-${index}`}>
+              <Input
+                className="font-mono"
+                aria-label={`${patternLabels[key]} ${index + 1}`}
+                spellCheck={false}
+                value={pattern}
+                disabled={busy}
+                aria-invalid={Boolean(errors[key])}
+                onChange={(event) => updatePattern(key, index, event.currentTarget.value)}
+              />
               <Button
                 type="button"
                 variant="ghost"
                 size="icon"
                 aria-label={`${patternLabels[key]} ${index + 1} 제거`}
+                title="제거"
                 disabled={busy}
                 onClick={() => removePattern(key, index)}
               >
-                <Trash2Icon aria-hidden="true" />
+                <Trash2Icon />
               </Button>
             </div>
           ))}
-          {errors[key] ? (
-            <p className="rule-field-error">{errors[key]}</p>
-          ) : null}
+          <FieldError>{errors[key]}</FieldError>
           <Button
             type="button"
             variant="outline"
             size="sm"
+            className="self-start"
             disabled={busy || draft[key].length >= 32}
             onClick={() => addPattern(key)}
           >
-            <PlusIcon data-icon="inline-start" />
+            <PlusIcon />
             {patternLabels[key].replace(" glob", "")} 추가
           </Button>
-        </fieldset>
+        </FieldSet>
       ))}
 
-      <div className="rule-preview" aria-live="polite">
-        <span>파일 경로 미리보기</span>
-        <div className="rule-preview-flow">
-          <div>
-            <small>원본 예시</small>
-            <code>{preview.source}</code>
-          </div>
-          <span aria-hidden="true">→</span>
-          <div>
-            <small>백업 결과</small>
-            <code>{preview.result}</code>
-          </div>
-        </div>
-      </div>
-
-      {testResult ? (
-        <Alert>
-          <AlertTitle>연결된 디스크 테스트 결과</AlertTitle>
-          <AlertDescription>
-            {testResult.matched_volumes.length > 0 ? (
-              <p>
-                {testResult.matched_volumes.join(", ")} ·{" "}
-                {testResult.matched_file_count}개 파일
-              </p>
-            ) : (
-              <p>현재 일치하는 녹음기가 없습니다.</p>
-            )}
-            {testResult.conflict_rule_names.length > 0 ? (
-              <p>충돌 규칙: {testResult.conflict_rule_names.join(", ")}</p>
-            ) : null}
-          </AlertDescription>
-        </Alert>
-      ) : null}
-
-      {testError ? (
-        <Alert variant="destructive">
-          <AlertTitle>규칙을 테스트하지 못했습니다</AlertTitle>
-          <AlertDescription>
-            입력한 규칙을 확인한 뒤 다시 시도해 주세요.
-          </AlertDescription>
-        </Alert>
-      ) : null}
-
-      <div className="rule-editor-actions">
-        <Button
-          type="button"
-          variant="outline"
-          disabled={busy || testing}
-          onClick={onCancel}
-        >
-          취소
-        </Button>
-        <Button
-          type="button"
-          variant="outline"
-          disabled={busy || testing}
-          onClick={() => void runTest()}
-        >
-          {testing ? (
-            <Spinner data-icon="inline-start" />
-          ) : (
-            <TestTube2Icon data-icon="inline-start" />
-          )}
-          연결된 디스크에서 테스트
-        </Button>
-        <Button
-          type="button"
-          disabled={busy || testing}
-          onClick={() => void save()}
-        >
-          {busy ? <Spinner data-icon="inline-start" /> : null}
-          규칙 저장
-        </Button>
-      </div>
-    </section>
+      <Field orientation="horizontal" className="gap-4">
+        <FieldContent className="gap-0.5">
+          <FieldLabel htmlFor={`${formId}-enabled`}>규칙 사용</FieldLabel>
+          <FieldDescription>
+            끄면 규칙은 남겨 두고 새 녹음기에는 적용하지 않습니다.
+          </FieldDescription>
+        </FieldContent>
+        <Switch
+          id={`${formId}-enabled`}
+          checked={draft.enabled}
+          disabled={busy}
+          onCheckedChange={(enabled) => setDraft((current) => ({ ...current, enabled }))}
+        />
+      </Field>
+    </EditorDialog>
   );
 }
 
-function RuleInput({
+function TextField({
   label,
-  value,
   error,
-  disabled,
-  hint,
-  list,
   onChange,
-}: {
+  ...props
+}: Omit<ComponentProps<typeof Input>, "onChange"> & {
+  id: string;
   label: string;
-  value: string;
   error?: string;
-  disabled: boolean;
-  hint?: string;
-  list?: string;
   onChange: (value: string) => void;
 }) {
+  const errorId = `${props.id}-error`;
   return (
-    <label className="rule-input">
-      <span>{label}</span>
-      <input
-        aria-label={label}
-        value={value}
-        list={list}
-        disabled={disabled}
+    <Field className="gap-1.5" data-invalid={error ? true : undefined}>
+      <FieldLabel htmlFor={props.id}>{label}</FieldLabel>
+      <Input
+        {...props}
         aria-invalid={Boolean(error)}
+        aria-describedby={error ? errorId : undefined}
         onChange={(event) => onChange(event.currentTarget.value)}
       />
-      {hint && !error ? <small className="rule-field-hint">{hint}</small> : null}
-      {error ? <small className="rule-field-error">{error}</small> : null}
-    </label>
+      <FieldError id={errorId}>{error}</FieldError>
+    </Field>
   );
 }

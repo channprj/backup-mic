@@ -7,10 +7,19 @@ import {
   XIcon,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { ScrollArea } from "@/components/ui/scroll-area";
+import {
+  Item,
+  ItemActions,
+  ItemContent,
+  ItemDescription,
+  ItemMedia,
+  ItemTitle,
+} from "@/components/ui/item";
 import { Spinner } from "@/components/ui/spinner";
+import { cn } from "@/lib/utils";
 import type { AppSnapshot } from "./contracts";
 import { activityLabel, formatBytes, formatTime } from "./format";
+import { ProductMark } from "./ProductMark";
 
 export function PopoverHeader({
   mountedCount,
@@ -30,29 +39,30 @@ export function PopoverHeader({
   onShowSettings: () => void;
 }) {
   return (
-    <header className="app-header">
-      <div className="product-identity">
-        <div className="product-mark" aria-hidden="true">
-          <span />
-          <span />
-        </div>
-        <div>
-          <h1>Backup Mic</h1>
-          <p>로컬 · SHA-256 검증</p>
-        </div>
-      </div>
-      {setupComplete ? (
-        <div className="header-actions">
-          <div
-            className="connection-summary"
+    <header className="flex items-center gap-2.5 px-4 pt-3.5 pb-3">
+      <ProductMark />
+      <div className="min-w-0 flex-1">
+        <h1 className="leading-tight font-semibold">Backup Mic</h1>
+        {setupComplete ? (
+          <p
+            className="flex items-center gap-1.5 text-xs text-muted-foreground"
             role="status"
             aria-label={`${mountedCount}개 녹음기 연결됨`}
           >
-            <span className={mountedCount > 0 ? "status-dot is-connected" : "status-dot"} />
-            {mountedCount}개
-          </div>
+            <span
+              className={cn(
+                "size-1.5 rounded-full transition-colors",
+                mountedCount > 0 ? "bg-success" : "bg-muted-foreground/50",
+              )}
+              aria-hidden="true"
+            />
+            {mountedCount > 0 ? `녹음기 ${mountedCount}개 연결됨` : "연결된 녹음기 없음"}
+          </p>
+        ) : null}
+      </div>
+      {setupComplete ? (
+        <div className="flex items-center gap-0.5">
           <Button
-            className="header-refresh"
             variant="ghost"
             size="icon"
             aria-label="녹음기 다시 확인 및 백업"
@@ -62,9 +72,15 @@ export function PopoverHeader({
           >
             {pending === "backup" ? <Spinner /> : <RefreshCwIcon />}
           </Button>
-          <Button variant="ghost" size="sm" disabled={busy} onClick={onShowSettings}>
-            <SettingsIcon data-icon="inline-start" />
-            Settings…
+          <Button
+            variant="ghost"
+            size="icon"
+            aria-label="설정"
+            title="설정"
+            disabled={busy}
+            onClick={onShowSettings}
+          >
+            <SettingsIcon />
           </Button>
         </div>
       ) : null}
@@ -72,34 +88,55 @@ export function PopoverHeader({
   );
 }
 
+const severityDot = {
+  info: "bg-muted-foreground/50",
+  success: "bg-success",
+  warning: "bg-warning",
+  error: "bg-destructive",
+} as const;
+
 export function ActivityFeed({ activity }: { activity: AppSnapshot["recent_activity"] }) {
   return (
-    <section className="activity-section" aria-labelledby="activity-title">
-      <div className="section-heading">
-        <h2 id="activity-title">최근 활동</h2>
-        <span>{activity.length}</span>
+    <section aria-labelledby="activity-title">
+      <div className="flex items-baseline justify-between pb-1.5 text-xs text-muted-foreground">
+        <h2 id="activity-title" className="font-medium">
+          최근 활동
+        </h2>
+        <span className="tabular-nums">{activity.length}</span>
       </div>
-      <ScrollArea className="activity-scroll">
-        {activity.length ? (
-          <ol className="activity-list">
-            {activity.map((entry, index) => (
-              <li key={`${entry.occurred_at}-${entry.code}-${index}`}>
-                <span className={`activity-node is-${entry.severity}`} aria-hidden="true" />
-                <div>
-                  <p>{activityLabel(entry.code, entry.source_label)}</p>
-                  <span>
+      {activity.length ? (
+        <ol>
+          {activity.map((entry, index) => (
+            <Item
+              // The list grows at the top, so counting from the end keeps each row's identity.
+              key={`${entry.occurred_at}-${entry.code}-${activity.length - index}`}
+              asChild
+              className="gap-2.5 px-0 py-1.5 animate-in fade-in-0 duration-300"
+            >
+              <li>
+                <ItemMedia className="mt-0.5">
+                  <span
+                    className={cn("size-1.5 rounded-full", severityDot[entry.severity])}
+                    aria-hidden="true"
+                  />
+                </ItemMedia>
+                <ItemContent>
+                  <ItemTitle className="font-normal">
+                    {activityLabel(entry.code, entry.source_label)}
+                  </ItemTitle>
+                  <ItemDescription className="tabular-nums">
                     {formatTime(entry.occurred_at)}
                     {entry.count_value !== null ? ` · ${entry.count_value}개` : ""}
                     {entry.byte_value !== null ? ` · ${formatBytes(entry.byte_value)}` : ""}
-                  </span>
-                </div>
+                  </ItemDescription>
+                </ItemContent>
               </li>
-            ))}
-          </ol>
-        ) : (
-          <p className="activity-empty">첫 백업 활동이 여기에 기록됩니다.</p>
-        )}
-      </ScrollArea>
+            </Item>
+          ))}
+        </ol>
+      ) : (
+        <p className="py-1.5 text-muted-foreground">첫 백업 활동이 여기에 기록됩니다.</p>
+      )}
     </section>
   );
 }
@@ -130,67 +167,61 @@ export function PopoverFooter({
   onQuit: () => void;
 }) {
   return (
-    <footer className="app-footer">
-      <div className="utility-actions">
-        {setupComplete ? (
-          <>
-            {active ? (
-              <Button
-                variant="outline"
-                size="sm"
-                aria-label="백업 취소"
-                disabled={cancelRequested || busy}
-                onClick={onCancel}
-              >
-                {cancelRequested ? (
-                  <Spinner data-icon="inline-start" />
-                ) : (
-                  <XIcon data-icon="inline-start" />
-                )}
-                {cancelRequested ? "취소 중…" : "백업 취소"}
-              </Button>
-            ) : (
-              <Button
-                variant="ghost"
-                size="sm"
-                aria-label="지금 백업"
-                disabled={busy}
-                onClick={onRefresh}
-              >
-                {pending === "backup" ? (
-                  <Spinner data-icon="inline-start" />
-                ) : (
-                  <RefreshCwIcon data-icon="inline-start" />
-                )}
-                지금 백업
-              </Button>
-            )}
-            <Button variant="ghost" size="sm" disabled={busy} onClick={onOpenDestination}>
-              <FolderOpenIcon data-icon="inline-start" />
-              백업 폴더
+    <footer className="flex items-center gap-2 border-t px-4 py-3">
+      {setupComplete ? (
+        <>
+          {active ? (
+            <Button
+              variant="outline"
+              className="flex-1"
+              aria-label="백업 취소"
+              disabled={cancelRequested || busy}
+              onClick={onCancel}
+            >
+              {cancelRequested ? <Spinner /> : <XIcon />}
+              {cancelRequested ? "취소 중…" : "백업 취소"}
+            </Button>
+          ) : (
+            <Button className="flex-1" aria-label="지금 백업" disabled={busy} onClick={onRefresh}>
+              {pending === "backup" ? <Spinner /> : null}
+              지금 백업
+            </Button>
+          )}
+          <ItemActions className="gap-0.5">
+            <Button
+              variant="ghost"
+              size="icon"
+              aria-label="백업 폴더"
+              title="백업 폴더 열기"
+              disabled={busy}
+              onClick={onOpenDestination}
+            >
+              <FolderOpenIcon />
             </Button>
             <Button
               variant="ghost"
-              size="sm"
+              size="icon"
               aria-label="로그 열기"
+              title="로그 열기"
               disabled={!logAvailable || busy}
               onClick={onOpenLogs}
             >
-              <FileTextIcon data-icon="inline-start" />
-              로그
+              <FileTextIcon />
             </Button>
-          </>
-        ) : null}
-        <Button
-          variant="ghost"
-          size="icon"
-          aria-label="앱 종료"
-          disabled={busy}
-          onClick={onQuit}
-        >
-          <PowerIcon data-icon="inline-start" />
-        </Button>
-      </div>
+          </ItemActions>
+        </>
+      ) : null}
+      <Button
+        variant="ghost"
+        size="icon"
+        className={setupComplete ? "-ml-1.5" : "ml-auto"}
+        aria-label="앱 종료"
+        title="앱 종료"
+        disabled={busy}
+        onClick={onQuit}
+      >
+        <PowerIcon />
+      </Button>
     </footer>
   );
 }

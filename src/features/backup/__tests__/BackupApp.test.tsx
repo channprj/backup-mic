@@ -14,5 +14,5 @@ import { BackupApp } from "../BackupApp";
 it("renders the glanceable backup surface from the shared typed snapshot", () => {
   render(<BackupApp />);
   expect(screen.getByRole("main", { name: "Backup Mic" })).toBeInTheDocument();
-  expect(screen.getByRole("button", { name: "Settings…" })).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "설정" })).toBeInTheDocument();
 });
