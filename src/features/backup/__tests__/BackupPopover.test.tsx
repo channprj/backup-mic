@@ -286,6 +286,22 @@ describe("BackupPopover", () => {
     expect(shown[0]).toBe(shown[1]);
   });
 
+  it("announces the title but not the numbers that keep changing", () => {
+    renderPopover(copying);
+    const announced = (text: string) =>
+      screen.getByText(text).closest("[aria-live]")?.getAttribute("aria-live");
+    expect(announced("녹음을 복사하고 확인하는 중")).toBe("polite");
+    expect(announced("42%")).toBe("off");
+    expect(announced("50 MB / 100 MB")).toBe("off");
+  });
+
+  it("ticks every step while a finished backup is being recorded", () => {
+    renderPopover({ ...copying, phase: "verifying", current_stage: null });
+    expect(screen.getByText("백업을 마무리하는 중")).toBeInTheDocument();
+    const steps = within(screen.getByLabelText("백업 단계")).getAllByRole("listitem");
+    expect(steps.map((step) => step.querySelector(".lucide-check") !== null)).toEqual([true, true]);
+  });
+
   it("keeps counting when a recorder is plugged in during a backup", () => {
     renderPopover({ ...copying, phase: "detecting", current_stage: "conversion" });
     expect(screen.getByText("M4A로 변환하고 확인하는 중")).toBeInTheDocument();

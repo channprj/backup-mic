@@ -39,10 +39,16 @@ export function isWaitingForDevice(snapshot: AppSnapshot) {
   return snapshot.phase === "detecting" && snapshot.message_code === "waiting_for_device";
 }
 
+/** Every file is done and only the result has to be recorded. */
+export function isFinishing(snapshot: AppSnapshot) {
+  return snapshot.phase === "verifying" && snapshot.current_stage === null;
+}
+
 export function activeTitle(snapshot: AppSnapshot) {
   if (isWaitingForDevice(snapshot)) return "녹음기 연결을 기다리는 중";
   if (snapshot.phase === "scanning") return "백업할 파일을 찾는 중";
   if (snapshot.phase === "checking_capacity") return "저장 공간을 확인하는 중";
+  if (isFinishing(snapshot)) return "백업을 마무리하는 중";
   switch (snapshot.current_stage) {
     // These two take turns for every file, so they share a title that stays still.
     case "copy":

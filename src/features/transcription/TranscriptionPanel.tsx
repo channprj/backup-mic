@@ -222,7 +222,9 @@ function JobRow({
       >
         {transcribing ? (
           <>
-            <span className="font-semibold text-primary tabular-nums">{job.percent}%</span>
+            <span className="font-semibold text-primary tabular-nums" aria-live="off">
+              {job.percent}%
+            </span>
             <Button variant="outline" aria-label="중단" disabled={pending} onClick={onCancel}>
               {pending ? <Spinner /> : <SquareIcon />}
               중단
@@ -236,7 +238,7 @@ function JobRow({
         )}
       </SettingField>
       {transcribing ? (
-        <div className={`px-4 pb-3.5 ${enter}`}>
+        <div className={`px-4 pb-3.5 ${enter}`} aria-live="off">
           <Progress value={job.percent} aria-label={`전사 진행률 ${job.percent}%`} />
         </div>
       ) : null}

@@ -36,6 +36,7 @@ import {
   errorCopy,
   formatBytes,
   formatCompactTime,
+  isFinishing,
   isWaitingForDevice,
   retirementOutcomeLabel,
 } from "./format";
@@ -61,7 +62,9 @@ export function ActiveStatus({ snapshot }: { snapshot: AppSnapshot }) {
             ? "녹음기를 연결하면 백업을 자동으로 시작합니다."
             : "완료될 때까지 녹음기를 연결해 두세요."}
         </CardDescription>
+        {/* The title is announced; numbers that change four times a second are not. */}
         <CardAction
+          aria-live="off"
           className={cn(
             "font-semibold tabular-nums",
             findingFiles ? "text-muted-foreground" : "text-2xl text-primary",
@@ -71,7 +74,7 @@ export function ActiveStatus({ snapshot }: { snapshot: AppSnapshot }) {
         </CardAction>
       </CardHeader>
       {waitingForDevice ? null : (
-        <CardContent className="flex flex-col gap-3">
+        <CardContent className="flex flex-col gap-3" aria-live="off">
           <div className="flex flex-col gap-2">
             <Progress
               value={findingFiles ? undefined : progress.percent}
@@ -124,7 +127,9 @@ export function StageSequence({ snapshot }: { snapshot: AppSnapshot }) {
       ? retirementSteps
       : []),
   ];
-  const activeIndex = steps.findIndex((step) => visibleIn([step]));
+  const activeIndex = isFinishing(snapshot)
+    ? steps.length
+    : steps.findIndex((step) => visibleIn([step]));
   return (
     <ol className="flex flex-col gap-1.5" aria-label="백업 단계">
       {steps.map(([label, stages], index) => {
