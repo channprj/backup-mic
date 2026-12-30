@@ -13,6 +13,7 @@ pub mod models;
 mod output;
 mod queue;
 pub mod server;
+pub mod sign_in;
 mod timeline;
 mod tiny_asr;
 mod translate;

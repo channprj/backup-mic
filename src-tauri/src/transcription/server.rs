@@ -29,7 +29,7 @@ use crate::platform::macos::{
 };
 
 /// How often a running request or a wait checks for cancellation.
-const CANCEL_POLL: Duration = Duration::from_millis(50);
+pub(super) const CANCEL_POLL: Duration = Duration::from_millis(50);
 /// How long to wait before a chunk is sent again after the server failed on it. Long enough for
 /// the server to restart, because giving up starts the recording over.
 const RESEND_AFTER: [Duration; 3] = [
@@ -105,6 +105,26 @@ impl Server {
         }
         Ok(self.keychain.save(key)?)
     }
+
+    /// Has the server delete a key that it issued to this app for a sign-in. One that is already
+    /// gone is fine, and so is one the user made there, which the server keeps.
+    ///
+    /// Blocking, for up to 20 seconds.
+    pub fn revoke_key(&self, key: &str) -> Result<(), EngineError> {
+        let arguments = ["--max-time", "20", "--request", "DELETE"].map(str::to_owned);
+        let reply = send(
+            &self.origin,
+            "/api/app-key",
+            &arguments,
+            &authorization(key),
+            None,
+            &AtomicBool::new(false),
+        )?;
+        match reply {
+            Some(reply) if matches!(reply.status, 204 | 401 | 409) => Ok(()),
+            _ => Err(EngineError::ServerUnavailable),
+        }
+    }
 }
 
 /// Cohere Transcribe 2 behind the server's OpenAI-style API.
@@ -115,10 +135,10 @@ pub struct ServerEngine {
 }
 
 /// What the server answered, once it answered at all.
-struct Reply {
-    status: u16,
+pub(super) struct Reply {
+    pub(super) status: u16,
     retry_after: Option<Duration>,
-    body: String,
+    pub(super) body: String,
 }
 
 impl Reply {
@@ -192,8 +212,7 @@ impl ServerEngine {
         }
     }
 
-    /// One request, or `None` when it did not get through. `config` is more of curl's
-    /// configuration, for what should not be read off its arguments.
+    /// One request with the key. See [`send`] for the rest.
     fn request(
         &self,
         path: &str,
@@ -206,46 +225,65 @@ impl ServerEngine {
         // curl leaves the file alone when nothing comes back, and what it holds then is the
         // answer to the chunk before.
         let _ = fs::remove_file(&body);
-        let mut child = command_at(Priority::Background, "/usr/bin/curl")
-            .args(curl_arguments(&self.origin, path, &body))
-            .args(arguments)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|_| EngineError::ServerUnavailable)?;
-        let written = child.stdin.take().map(|mut stdin| {
-            write!(
-                stdin,
-                "header = \"Authorization: Bearer {}\"\n{config}",
-                self.key
-            )
-        });
-        let status = loop {
-            if !matches!(written, Some(Ok(()))) || cancel.load(Ordering::SeqCst) {
-                let _ = child.kill();
-                let _ = child.wait();
-                if cancel.load(Ordering::SeqCst) {
-                    return Err(EngineError::Cancelled);
-                }
-                return Ok(None);
+        let config = authorization(&self.key) + config;
+        send(&self.origin, path, arguments, &config, Some(&body), cancel)
+    }
+}
+
+/// The key as a line of curl's configuration.
+fn authorization(key: &str) -> String {
+    format!("header = \"Authorization: Bearer {key}\"\n")
+}
+
+/// One request, or `None` when it did not get through. `config` is more of curl's configuration,
+/// for what should not be read off its arguments.
+///
+/// Without a file for it, the answer has to be short: nobody takes it from curl before curl is
+/// done.
+pub(super) fn send(
+    origin: &str,
+    path: &str,
+    arguments: &[String],
+    config: &str,
+    body: Option<&Path>,
+    cancel: &AtomicBool,
+) -> Result<Option<Reply>, EngineError> {
+    let mut child = command_at(Priority::Background, "/usr/bin/curl")
+        .args(curl_arguments(origin, path, body.unwrap_or(Path::new("-"))))
+        .args(arguments)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| EngineError::ServerUnavailable)?;
+    let written = child
+        .stdin
+        .take()
+        .map(|mut stdin| stdin.write_all(config.as_bytes()));
+    let status = loop {
+        if !matches!(written, Some(Ok(()))) || cancel.load(Ordering::SeqCst) {
+            let _ = child.kill();
+            let _ = child.wait();
+            if cancel.load(Ordering::SeqCst) {
+                return Err(EngineError::Cancelled);
             }
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) => std::thread::sleep(CANCEL_POLL),
-                Err(_) => return Ok(None),
-            }
-        };
-        let mut summary = String::new();
-        let read = child
-            .stdout
-            .take()
-            .map(|mut stdout| stdout.read_to_string(&mut summary));
-        if !status.success() || !matches!(read, Some(Ok(_))) {
             return Ok(None);
         }
-        Ok(read_reply(&summary, &body))
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => std::thread::sleep(CANCEL_POLL),
+            Err(_) => return Ok(None),
+        }
+    };
+    let mut output = String::new();
+    let read = child
+        .stdout
+        .take()
+        .map(|mut stdout| stdout.read_to_string(&mut output));
+    if !status.success() || !matches!(read, Some(Ok(_))) {
+        return Ok(None);
     }
+    Ok(read_reply(&output, body))
 }
 
 impl TranscriptionEngine for ServerEngine {
@@ -309,7 +347,7 @@ fn curl_arguments(origin: &str, path: &str, body: &Path) -> Vec<std::ffi::OsStri
         "--config",
         "-",
         "--write-out",
-        "%{http_code} %header{retry-after}",
+        "\n%{http_code} %header{retry-after}",
         "--url",
         &format!("{origin}{path}"),
         "--output",
@@ -320,11 +358,12 @@ fn curl_arguments(origin: &str, path: &str, body: &Path) -> Vec<std::ffi::OsStri
     .collect()
 }
 
-fn read_reply(summary: &str, body: &Path) -> Option<Reply> {
+fn read_reply(output: &str, body: Option<&Path>) -> Option<Reply> {
+    let (text, summary) = output.rsplit_once('\n')?;
     let (status, retry_after) = summary.split_once(' ')?;
-    let mut text = String::new();
+    let mut text = text.to_owned();
     // No file is written for an empty body.
-    if let Ok(file) = File::open(body) {
+    if let Some(Ok(file)) = body.map(File::open) {
         file.take(MAX_RESPONSE_BYTES)
             .read_to_string(&mut text)
             .ok()?;
@@ -393,7 +432,7 @@ fn write_wav(path: &Path, samples: &[f32]) -> io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::{
         net::{TcpListener, TcpStream},
         process::Command,
@@ -408,20 +447,20 @@ mod tests {
     use super::*;
     use crate::platform::macos::keychain::throwaway;
 
-    const KEY: &str = "sk-example-AAAAAAAAAAAAAAAA_-";
+    pub(in crate::transcription) const KEY: &str = "sk-example-AAAAAAAAAAAAAAAA_-";
     /// An answer that never comes.
-    const NOTHING: &str = "";
+    pub(in crate::transcription) const NOTHING: &str = "";
     const HEARD: &str = r#"{"duration":2,"text":"안녕하세요.","segments":[{"id":0,"start":0,"end":2,"text":"안녕하세요."}],"words":[{"word":"안녕하세요.","start":1,"end":1.5}]}"#;
 
     /// A server on this Mac that gives its answers in turn and keeps what it was asked.
-    struct Fake {
-        origin: String,
-        asked: Arc<Mutex<Vec<String>>>,
+    pub(in crate::transcription) struct Fake {
+        pub(in crate::transcription) origin: String,
+        pub(in crate::transcription) asked: Arc<Mutex<Vec<String>>>,
         thread: thread::JoinHandle<()>,
     }
 
     impl Fake {
-        fn answering(answers: Vec<String>) -> Self {
+        pub(in crate::transcription) fn answering(answers: Vec<String>) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let origin = format!("http://{}", listener.local_addr().unwrap());
             let asked = Arc::new(Mutex::new(Vec::new()));
@@ -453,7 +492,7 @@ mod tests {
         }
 
         /// Everything asked, once every answer was used.
-        fn asked(self) -> Vec<String> {
+        pub(in crate::transcription) fn asked(self) -> Vec<String> {
             self.thread.join().unwrap();
             self.asked.lock().unwrap().clone()
         }
@@ -486,7 +525,7 @@ mod tests {
         }
     }
 
-    fn answer(status: u16, headers: &str, body: &str) -> String {
+    pub(in crate::transcription) fn answer(status: u16, headers: &str, body: &str) -> String {
         format!(
             "HTTP/1.1 {status} Status\r\nConnection: close\r\nContent-Length: {}\r\n{headers}\r\n{body}",
             body.len()
@@ -733,6 +772,34 @@ mod tests {
         let down = Fake::answering(vec![answer(502, "", "{}")]);
         assert_eq!(with(&down).save_key(KEY), Ok(()));
         assert_eq!(keychain.read().unwrap().as_deref(), Some(KEY));
+    }
+
+    #[test]
+    fn a_key_is_taken_back_and_one_that_is_gone_is_fine() {
+        let directory = tempfile::tempdir().unwrap();
+        let revoke = |fake: &Fake| {
+            Server {
+                origin: fake.origin.clone(),
+                keychain: throwaway(tempfile::tempdir_in(&directory).unwrap().path()),
+            }
+            .revoke_key(KEY)
+        };
+        for (status, expected) in [
+            (204, Ok(())),
+            (401, Ok(())),
+            (409, Ok(())),
+            (403, Err(EngineError::ServerUnavailable)),
+            (429, Err(EngineError::ServerUnavailable)),
+            (502, Err(EngineError::ServerUnavailable)),
+        ] {
+            let fake = Fake::answering(vec![answer(status, "", "")]);
+            assert_eq!(revoke(&fake), expected, "{status}");
+            let asked = fake.asked().remove(0);
+            assert!(asked.starts_with("DELETE /api/app-key HTTP/1.1\r\n"));
+            assert!(asked.contains(&format!("Authorization: Bearer {KEY}\r\n")));
+        }
+        let gone = Fake::answering(Vec::new());
+        assert_eq!(revoke(&gone), Err(EngineError::ServerUnavailable));
     }
 
     /// Sends a spoken sentence to the real server with the key in the login Keychain:
