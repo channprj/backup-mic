@@ -5,6 +5,7 @@
 //! from the ledger before every file, so a change made mid-run applies to the next recording.
 
 use std::{
+    collections::HashSet,
     sync::{
         Arc, PoisonError,
         atomic::{AtomicBool, Ordering},
@@ -134,6 +135,8 @@ impl TranscriptionService {
 
     fn run_pass(&self, app: &AppHandle, helper: &mut dyn TranscriptionEngine) {
         let mut server_checked = false;
+        // An earlier backup folder that is full or locked must not hold up what goes elsewhere.
+        let mut unwritable = HashSet::new();
         loop {
             let at_work = self.inner.at_work.lock();
             // In place before the settings are read: whoever changes them cancels afterwards, so a
@@ -157,7 +160,7 @@ impl TranscriptionService {
                 }
                 continue;
             }
-            let candidates = match self.pending(&settings) {
+            let mut candidates = match self.pending(&settings) {
                 Ok(candidates) => candidates,
                 Err(error) => {
                     self.inner.state.report_failure(
@@ -171,6 +174,7 @@ impl TranscriptionService {
                     return;
                 }
             };
+            candidates.retain(|candidate| !unwritable.contains(&candidate.output_root));
             let queued = candidates.len() as u64;
             if queued == 0 {
                 self.set_phase(app, TranscriptionPhaseDto::Idle, 0);
@@ -201,11 +205,11 @@ impl TranscriptionService {
                 return;
             };
             if self.create_output_folder(&candidate.output_root).is_err() {
-                if self.is_waiting(&candidate) {
-                    continue;
+                if !self.is_waiting(&candidate) {
+                    self.show_output_failure(app);
+                    unwritable.insert(candidate.output_root);
                 }
-                self.fail_pass(app, "transcription_output_failed");
-                return;
+                continue;
             }
             let stop = if on_server {
                 // Read for every recording, so a replaced key is used from the next one on.
@@ -581,13 +585,12 @@ impl TranscriptionService {
         }
     }
 
-    fn fail_pass(&self, app: &AppHandle, message_code: &str) {
-        let public = public_error(message_code, true);
+    fn show_output_failure(&self, app: &AppHandle) {
+        let public = public_error(EngineError::OutputFailed.message_code(), true);
         self.inner
             .state
             .report_public_failure("transcription", "queue", &public, None);
         self.inner.runtime.lock().error = Some(public);
-        self.set_phase(app, TranscriptionPhaseDto::Idle, 0);
         self.publish(app);
     }
 }
