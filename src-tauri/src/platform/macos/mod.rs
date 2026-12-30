@@ -1,6 +1,7 @@
 //! Safe macOS device-monitor facade. The C FFI lives in `ffi`.
 
 pub mod audio;
+pub mod folder;
 pub mod keychain;
 pub mod priority;
 pub mod trash;
