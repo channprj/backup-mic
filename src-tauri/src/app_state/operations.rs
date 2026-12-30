@@ -44,11 +44,18 @@ impl AppState {
         self.manual_backup.finish(claim);
     }
 
+    /// An automatic backup lost these recorders. Only a request the user made while it ran waits for
+    /// them: automatic backup starts by itself when they return, unless it is off by then.
     pub(crate) fn interrupt_manual_backup<I>(&self, sources: I)
     where
         I: IntoIterator<Item = SourceId>,
     {
-        self.manual_backup.interrupt(sources);
+        self.manual_backup.interrupt(
+            sources
+                .into_iter()
+                .filter(|source| self.manual_backup.should_start_for(source))
+                .collect::<Vec<_>>(),
+        );
     }
 
     pub(crate) fn interrupt_manual_backup_claim<I>(

@@ -43,10 +43,17 @@ impl BackupIntent {
     }
 
     /// What to start now. A start the backup folder refused is not tried again until the folder
-    /// can be used, so the failure is reported once.
-    fn due(&self, storage_is_usable: bool) -> Option<BackupTrigger> {
-        self.trigger
-            .filter(|_| storage_is_usable || !self.waits_for_storage)
+    /// can be used, so the failure is reported once. While automatic backup is off only the user's
+    /// own request starts; what else waits is kept for when it is on again.
+    fn due(&self, state: &AppState, is_manual: bool) -> Option<BackupTrigger> {
+        let trigger = self
+            .trigger
+            .filter(|_| !self.waits_for_storage || state.storage_is_usable())?;
+        if is_manual {
+            Some(BackupTrigger::Manual)
+        } else {
+            state.automatic_backup_enabled().then_some(trigger)
+        }
     }
 
     /// Returns whether `result` is a failure to report.
@@ -193,13 +200,8 @@ impl DeviceOrchestrator {
                     if matched_sources.is_empty() {
                         intent = BackupIntent::default();
                     }
-                    let Some(trigger) = intent.due(state.storage_is_usable()) else {
+                    let Some(trigger) = intent.due(&state, is_manual) else {
                         continue;
-                    };
-                    let trigger = if is_manual {
-                        BackupTrigger::Manual
-                    } else {
-                        trigger
                     };
                     let result = start_backup(app.clone(), state.clone(), trigger);
                     let is_failure = intent.settle(&result);
@@ -248,31 +250,101 @@ impl Drop for DeviceOrchestrator {
 
 #[cfg(test)]
 mod tests {
+    use backup_core::ledger::Ledger;
+    use backup_core::preferences::PreferenceFlag;
+    use tempfile::{TempDir, tempdir};
+
+    use crate::dto::{StorageDto, StorageStatusDto};
+
     use super::*;
+
+    struct Fixture {
+        state: AppState,
+        _root: TempDir,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let root = tempdir().unwrap();
+            let ledger = Ledger::open(root.path().join("ledger.sqlite3")).unwrap();
+            let state = AppState::new(ledger, root.path().to_path_buf(), true, false).unwrap();
+            Self { state, _root: root }
+        }
+
+        fn storage_is(&self, status: StorageStatusDto) {
+            self.state.runtime.lock().snapshot.storage = Some(StorageDto {
+                status,
+                volume_name: None,
+                free_bytes: None,
+                cloud: None,
+                recording_count: 0,
+                recording_bytes: 0,
+            });
+        }
+
+        fn switch_automatic_backup(&self, enabled: bool) {
+            let preferences = self
+                .state
+                .persist_flag(
+                    PreferenceFlag::AutomaticBackup,
+                    enabled,
+                    "2026-08-10T00:00:00Z",
+                )
+                .unwrap();
+            self.state.apply_persisted_preferences(preferences);
+        }
+    }
 
     #[test]
     fn a_backup_waits_for_its_folder_and_starts_when_the_folder_is_back() {
+        let fixture = Fixture::new();
         let mut intent = BackupIntent::default();
-        assert_eq!(intent.due(true), None);
+        assert_eq!(intent.due(&fixture.state, false), None);
         intent.request(BackupTrigger::DeviceDetected);
         intent.request(BackupTrigger::DestinationAvailable);
-        assert_eq!(intent.due(false), Some(BackupTrigger::DeviceDetected));
+        fixture.storage_is(StorageStatusDto::VolumeMissing);
+        let first = Some(BackupTrigger::DeviceDetected);
+        assert_eq!(intent.due(&fixture.state, false), first);
 
         assert!(intent.settle(&Err(CoreError::DestinationVolumeMissing)));
-        assert_eq!(intent.due(false), None);
-        assert_eq!(intent.due(true), Some(BackupTrigger::DeviceDetected));
+        assert_eq!(intent.due(&fixture.state, false), None);
+        fixture.storage_is(StorageStatusDto::Available);
+        assert_eq!(intent.due(&fixture.state, false), first);
 
         assert!(!intent.settle(&Err(CoreError::Busy)));
-        assert_eq!(intent.due(true), Some(BackupTrigger::DeviceDetected));
+        assert_eq!(intent.due(&fixture.state, false), first);
         assert!(!intent.settle(&Ok(())));
-        assert_eq!(intent.due(true), None);
+        assert_eq!(intent.due(&fixture.state, false), None);
+    }
+
+    #[test]
+    fn a_backup_nobody_asked_for_waits_while_automatic_backup_is_off() {
+        let fixture = Fixture::new();
+        for refused in [CoreError::DestinationVolumeMissing, CoreError::Busy] {
+            let mut intent = BackupIntent::default();
+            intent.request(BackupTrigger::DeviceDetected);
+            intent.settle(&Err(refused));
+
+            fixture.switch_automatic_backup(false);
+            assert_eq!(intent.due(&fixture.state, false), None);
+            assert_eq!(
+                intent.due(&fixture.state, true),
+                Some(BackupTrigger::Manual)
+            );
+            fixture.switch_automatic_backup(true);
+            assert_eq!(
+                intent.due(&fixture.state, false),
+                Some(BackupTrigger::DeviceDetected)
+            );
+        }
     }
 
     #[test]
     fn a_backup_that_cannot_start_for_another_reason_is_reported_and_dropped() {
+        let fixture = Fixture::new();
         let mut intent = BackupIntent::default();
         intent.request(BackupTrigger::SourceChanged);
         assert!(intent.settle(&Err(CoreError::InvalidRequest)));
-        assert_eq!(intent.due(true), None);
+        assert_eq!(intent.due(&fixture.state, false), None);
     }
 }

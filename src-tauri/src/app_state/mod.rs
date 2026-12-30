@@ -379,6 +379,25 @@ mod tests {
     }
 
     #[test]
+    fn an_interrupted_automatic_backup_is_not_taken_for_a_request() {
+        let state_directory = tempdir().unwrap();
+        let destination = tempdir().unwrap();
+        let ledger = Ledger::open(state_directory.path().join("ledger.sqlite3")).unwrap();
+        let state = AppState::new(ledger, destination.path().to_path_buf(), true, false).unwrap();
+        let source = SourceId::new();
+
+        state.interrupt_manual_backup([source.clone()]);
+        assert!(!state.manual_backup_should_start_for(&source));
+        assert!(!state.manual_backup_is_waiting());
+
+        // The user asked while the automatic backup was running.
+        state.request_manual_backup();
+        state.interrupt_manual_backup([source.clone()]);
+        assert!(state.manual_backup_should_start_for(&source));
+        assert!(state.manual_backup_is_waiting());
+    }
+
+    #[test]
     fn matched_mount_phase_tracks_whether_backup_is_really_scheduled() {
         assert_eq!(mounted_source_phase(false), BackupPhase::Idle);
         assert_eq!(mounted_source_phase(true), BackupPhase::Detecting);
