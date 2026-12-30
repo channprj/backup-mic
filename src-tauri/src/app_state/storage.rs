@@ -21,6 +21,8 @@ use crate::platform::macos::folder::{
     FolderIdentity, external_volume_name, is_icloud_item, volume_is_mounted, volume_uuid,
 };
 
+use crate::transcription::backup_folder_changed;
+
 use super::reporting::activity_entry;
 use super::{AppState, publish_locked};
 
@@ -75,12 +77,14 @@ impl AppState {
         if look.changed {
             publish_locked(app, &mut self.runtime.lock());
         }
-        if look.followed
-            && let Err(error) = self.record_activity(
-                app,
-                activity_entry("destination_followed", None, ActivitySeverity::Info),
-            )
-        {
+        if !look.followed {
+            return;
+        }
+        backup_folder_changed(app);
+        if let Err(error) = self.record_activity(
+            app,
+            activity_entry("destination_followed", None, ActivitySeverity::Info),
+        ) {
             self.report_failure(
                 "follow_destination",
                 "activity_persistence",

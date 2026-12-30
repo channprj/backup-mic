@@ -59,6 +59,7 @@ describe("message copy", () => {
       "server_sign_in_blocked",
       "server_sign_in_timed_out",
       "server_sign_in_failed",
+      "server_key_not_revoked",
       "bundled_model_unavailable",
     ]) {
       expect(errorCopy(code).title, code).not.toBe(unknown);

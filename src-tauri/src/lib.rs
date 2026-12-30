@@ -85,6 +85,8 @@ pub fn run() {
             transcription::commands::select_local_model,
             transcription::commands::save_server_key,
             transcription::commands::delete_server_key,
+            transcription::commands::sign_in_to_server,
+            transcription::commands::cancel_server_sign_in,
             transcription::commands::select_whisper_model,
             transcription::commands::choose_custom_whisper_model,
             transcription::commands::choose_transcription_folder,

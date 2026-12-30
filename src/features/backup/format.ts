@@ -350,6 +350,11 @@ export function errorCopy(messageCode: string) {
       title: "내장 모델을 찾을 수 없습니다",
       detail: "앱을 다시 설치하거나 다른 전사 모델을 골라 주세요.",
     },
+    server_key_not_revoked: {
+      title: "서버에 있는 키는 지우지 못했습니다",
+      detail:
+        "이 Mac에서는 키를 지웠습니다. transcribe.chann.dev의 키 목록에서 Backup Mic 키를 삭제해 주세요.",
+    },
     server_key_storage_failed: {
       title: "키체인을 사용하지 못했습니다",
       detail: "macOS의 키체인 접근 앱에서 로그인 키체인이 잠겨 있는지 확인한 뒤 다시 시도해 주세요.",

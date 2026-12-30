@@ -29,7 +29,7 @@ use super::{
 };
 use crate::clock;
 
-pub const REGISTERED_COMMANDS: [&str; 18] = [
+pub const REGISTERED_COMMANDS: [&str; 20] = [
     "get_transcription_snapshot",
     "set_transcription_enabled",
     "save_transcription_options",
@@ -39,6 +39,8 @@ pub const REGISTERED_COMMANDS: [&str; 18] = [
     "select_local_model",
     "save_server_key",
     "delete_server_key",
+    "sign_in_to_server",
+    "cancel_server_sign_in",
     "select_whisper_model",
     "choose_custom_whisper_model",
     "choose_transcription_folder",
@@ -237,6 +239,32 @@ pub async fn delete_server_key(
         service.delete_server_key()
     })
     .await
+}
+
+/// Gets the key by signing in with Google in the browser. Later snapshots carry the result.
+#[tauri::command]
+pub async fn sign_in_to_server(
+    app: AppHandle,
+    service: State<'_, TranscriptionService>,
+) -> CommandResult {
+    service.start_sign_in(&app).map_err(|_| {
+        adapter(
+            service.inner(),
+            "sign_in_to_server",
+            "sign_in_start",
+            "server_sign_in_failed",
+        )
+    })?;
+    Ok(service.snapshot())
+}
+
+#[tauri::command]
+pub async fn cancel_server_sign_in(
+    app: AppHandle,
+    service: State<'_, TranscriptionService>,
+) -> CommandResult {
+    service.cancel_sign_in();
+    Ok(service.publish(&app))
 }
 
 #[tauri::command]

@@ -40,9 +40,10 @@ use backup_core::{
     },
 };
 use parking_lot::Mutex;
-use tauri::{AppHandle, Emitter as _};
+use tauri::{AppHandle, Emitter as _, Manager as _};
+use tauri_plugin_opener::OpenerExt as _;
 
-use crate::{app_state::AppState, clock, dto::destination_display_for};
+use crate::{app_state::AppState, clock, dto::destination_display_for, window};
 use dto::{
     LocalModelDto, ModelDownloadDto, ModelSourceDto, SelectedModelDto, ServerKeyDto,
     ServerModelDto, TranscriptionFolder, TranscriptionJobDto, TranscriptionSnapshotDto,
@@ -53,6 +54,7 @@ use models::{
     CurlFetcher, DownloadError, install_model, model_installed, model_path, regular_file_len,
 };
 use server::{KeyError, Server};
+use sign_in::SignInError;
 
 pub const TRANSCRIPTION_SNAPSHOT_EVENT: &str = "transcription-snapshot-changed";
 const DOWNLOAD_PUBLISH_INTERVAL: Duration = Duration::from_millis(500);
@@ -116,6 +118,8 @@ struct Runtime {
     download: Option<ActiveDownload>,
     job: TranscriptionJobDto,
     job_cancel: Arc<AtomicBool>,
+    /// Cancels the sign-in that is open in the browser, while there is one.
+    sign_in: Option<Arc<AtomicBool>>,
     error: Option<PublicError>,
 }
 
@@ -150,6 +154,7 @@ impl TranscriptionService {
                     download: None,
                     job: TranscriptionJobDto::default(),
                     job_cancel: Arc::new(AtomicBool::new(false)),
+                    sign_in: None,
                     error: None,
                 }),
                 save: tokio::sync::Mutex::new(()),
@@ -268,15 +273,20 @@ impl TranscriptionService {
     ///
     /// Blocking: it asks the server about the key first.
     pub fn save_server_key(&self, key: &str) -> Result<(), KeyError> {
-        self.inner.server.save_key(key.trim())?;
+        let key = key.trim();
+        let issued = self.issued_server_key();
+        self.inner.server.save_key(key)?;
         *self.inner.server_key.lock() = Some(ServerKeyDto::Saved);
         self.forget_server_account()?;
         self.request_run();
+        self.revoke(issued.filter(|issued| issued != key));
         Ok(())
     }
 
-    /// Forgets the API key and stops a recording being sent with it. Blocking.
+    /// Forgets the API key and stops a recording being sent with it. Blocking: a key that a
+    /// sign-in issued is deleted on the server too.
     pub fn delete_server_key(&self) -> Result<(), KeyError> {
+        let issued = self.issued_server_key();
         self.inner.server.keychain.delete()?;
         *self.inner.server_key.lock() = Some(ServerKeyDto::Missing);
         if self.settings().model == ModelChoice::Server {
@@ -284,7 +294,104 @@ impl TranscriptionService {
         }
         self.forget_server_account()?;
         self.wake();
+        self.revoke(issued);
         Ok(())
+    }
+
+    /// The saved key when a sign-in issued it, so that only this Mac has it.
+    fn issued_server_key(&self) -> Option<String> {
+        self.settings().server_account?;
+        self.inner.server.keychain.read().unwrap_or_default()
+    }
+
+    /// Deletes a key on the server that this Mac no longer has. It would never expire, so the
+    /// user is told when that fails.
+    fn revoke(&self, key: Option<String>) {
+        if let Some(key) = key
+            && self.inner.server.revoke_key(&key).is_err()
+        {
+            let public = public_error("server_key_not_revoked", false);
+            self.inner.state.report_public_failure(
+                "delete_server_key",
+                "server_key",
+                &public,
+                None,
+            );
+            self.inner.runtime.lock().error = Some(public);
+        }
+    }
+
+    /// Opens the browser for a sign-in with Google and finishes it in the background. It takes
+    /// the place of one that is still open.
+    pub fn start_sign_in(&self, app: &AppHandle) -> Result<(), CoreError> {
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cancel_sign_in();
+        {
+            let mut runtime = self.inner.runtime.lock();
+            runtime.sign_in = Some(cancel.clone());
+            runtime.error = None;
+        }
+        let service = self.clone();
+        let thread_app = app.clone();
+        let spawned = std::thread::Builder::new()
+            .name("server-sign-in".to_owned())
+            .spawn(move || {
+                let result = sign_in::sign_in(&service.inner.server, &cancel, |address| {
+                    thread_app.opener().open_url(address, None::<&str>).is_ok()
+                });
+                let is_signed_in = result.is_ok();
+                service.finish_sign_in(&cancel, result);
+                service.publish(&thread_app);
+                if is_signed_in {
+                    window::return_to_settings(&thread_app);
+                }
+            });
+        if spawned.is_err() {
+            self.cancel_sign_in();
+            return Err(CoreError::Busy);
+        }
+        self.publish(app);
+        Ok(())
+    }
+
+    pub fn cancel_sign_in(&self) {
+        if let Some(cancel) = self.inner.runtime.lock().sign_in.take() {
+            cancel.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Takes over what a sign-in brought. A key counts even when the sign-in was cancelled or
+    /// replaced at the last moment, because it is in the Keychain then. Blocking.
+    fn finish_sign_in(&self, cancel: &Arc<AtomicBool>, result: Result<String, SignInError>) {
+        let failure = match result {
+            Ok(account) => {
+                *self.inner.server_key.lock() = Some(ServerKeyDto::Saved);
+                let _save_guard = self.inner.save.blocking_lock();
+                let saved = self.update_settings(&clock::now_string(), |settings| {
+                    settings.server_account = Some(account);
+                    settings.model = ModelChoice::Server;
+                    Ok(())
+                });
+                self.request_run();
+                saved.err().map(|_| "setting_save_failed")
+            }
+            Err(error) => error.message_code(),
+        };
+        let is_current = {
+            let mut runtime = self.inner.runtime.lock();
+            let current = runtime.sign_in.take_if(|open| Arc::ptr_eq(open, cancel));
+            current.is_some()
+        };
+        if let Some(message_code) = failure.filter(|_| is_current) {
+            let public = public_error(message_code, true);
+            self.inner.state.report_public_failure(
+                "sign_in_to_server",
+                "server_key",
+                &public,
+                None,
+            );
+            self.inner.runtime.lock().error = Some(public);
+        }
     }
 
     /// Forgets whose key it was, once the key is another one or gone. Blocking.
@@ -309,7 +416,7 @@ impl TranscriptionService {
     }
 
     pub fn snapshot(&self) -> TranscriptionSnapshotDto {
-        let (settings, revision, download, job, error) = {
+        let (settings, revision, download, job, signing_in, error) = {
             let runtime = self.inner.runtime.lock();
             (
                 runtime.settings.clone(),
@@ -320,6 +427,7 @@ impl TranscriptionService {
                     total_bytes: download.total_bytes,
                 }),
                 runtime.job.clone(),
+                runtime.sign_in.is_some(),
                 runtime.error.clone(),
             )
         };
@@ -354,6 +462,7 @@ impl TranscriptionService {
         ];
         let server_model = ServerModelDto {
             account: settings.server_account,
+            signing_in,
             ..ServerModelDto::new(self.server_key())
         };
         let file_display = match self.selected_local_model() {
@@ -646,6 +755,14 @@ impl TranscriptionService {
     }
 }
 
+/// Shows and uses the backup folder as it is now: another one, or one that can be used again.
+pub(crate) fn backup_folder_changed(app: &AppHandle) {
+    if let Some(service) = app.try_state::<TranscriptionService>() {
+        service.publish(app);
+        service.wake();
+    }
+}
+
 pub(crate) fn public_error(message_code: &str, retryable: bool) -> PublicError {
     PublicError {
         code: PublicErrorCode::Internal,
@@ -663,10 +780,20 @@ mod tests {
 
     use backup_core::{ledger::Ledger, transcription::WhisperOptions};
 
+    use super::server::tests::{Fake, answer};
     use super::*;
     use crate::platform::macos::keychain::throwaway;
 
+    const KEY: &str = "sk-example-AAAAAAAAAAAAAAAA_-";
+
+    /// Nothing listens there, so a key is saved without an answer about it.
+    const NOWHERE: &str = "http://127.0.0.1:1";
+
     pub(super) fn service() -> (TranscriptionService, tempfile::TempDir) {
+        service_with_server_at(NOWHERE)
+    }
+
+    fn service_with_server_at(origin: &str) -> (TranscriptionService, tempfile::TempDir) {
         let root = tempfile::tempdir().unwrap();
         let ledger = Ledger::open(root.path().join("ledger.sqlite3")).unwrap();
         let destination = root.path().join("Backup Mic");
@@ -679,9 +806,8 @@ mod tests {
                 tiny_asr_directory: root.path().join("tinyasr"),
                 former_output_directory: root.path().join("Backup Mic Transcripts"),
             },
-            // Nothing listens there, so a key is saved without an answer about it.
             Server {
-                origin: "http://127.0.0.1:1".to_owned(),
+                origin: origin.to_owned(),
                 keychain: throwaway(root.path()),
             },
         );
@@ -789,9 +915,7 @@ mod tests {
             );
         };
         sign_in();
-        service
-            .save_server_key("sk-example-AAAAAAAAAAAAAAAA_-")
-            .unwrap();
+        service.save_server_key(KEY).unwrap();
         assert_eq!(service.snapshot().server_model.account, None);
         sign_in();
         service.delete_server_key().unwrap();
@@ -799,6 +923,102 @@ mod tests {
         let stored = service.app_state().ledger.lock();
         let stored = stored.read_transcription_settings().unwrap();
         assert_eq!(stored.server_account, None);
+    }
+
+    fn message_code(service: &TranscriptionService) -> Option<String> {
+        service.snapshot().error.map(|error| error.message_code)
+    }
+
+    /// Starts a sign-in as far as the settings window sees it.
+    fn open_sign_in(service: &TranscriptionService) -> Arc<AtomicBool> {
+        let cancel = Arc::new(AtomicBool::new(false));
+        service.inner.runtime.lock().sign_in = Some(cancel.clone());
+        cancel
+    }
+
+    #[test]
+    fn a_finished_sign_in_connects_the_account_and_chooses_the_server() {
+        let (service, _root) = service();
+        let cancel = open_sign_in(&service);
+        assert!(service.snapshot().server_model.signing_in);
+        service.inner.server.keychain.save(KEY).unwrap();
+        service.finish_sign_in(&cancel, Ok("person@example.com".to_owned()));
+
+        let snapshot = service.snapshot();
+        assert!(!snapshot.server_model.signing_in);
+        assert_eq!(snapshot.server_model.key, ServerKeyDto::Saved);
+        let account = snapshot.server_model.account.as_deref();
+        assert_eq!(account, Some("person@example.com"));
+        assert_eq!(snapshot.selected_model.source, ModelSourceDto::Server);
+        assert!(snapshot.selected_model.ready);
+        assert_eq!(snapshot.error, None);
+    }
+
+    #[test]
+    fn a_sign_in_that_fails_says_why_and_changes_nothing_else() {
+        let (service, _root) = service();
+        let cancel = open_sign_in(&service);
+        service.finish_sign_in(&cancel, Err(SignInError::Pending));
+        assert_eq!(
+            message_code(&service).as_deref(),
+            Some("server_sign_in_pending")
+        );
+        let snapshot = service.snapshot();
+        assert!(!snapshot.server_model.signing_in);
+        assert_eq!(snapshot.server_model.key, ServerKeyDto::Missing);
+        assert_eq!(snapshot.selected_model.source, ModelSourceDto::TinyAsr);
+    }
+
+    #[test]
+    fn a_sign_in_that_was_replaced_leaves_the_next_one_alone() {
+        let (service, _root) = service();
+        let earlier = open_sign_in(&service);
+        service.cancel_sign_in();
+        assert!(earlier.load(Ordering::SeqCst));
+        let next = open_sign_in(&service);
+        service.finish_sign_in(&earlier, Err(SignInError::TimedOut));
+        assert_eq!(message_code(&service), None);
+        assert!(service.snapshot().server_model.signing_in);
+        assert!(!next.load(Ordering::SeqCst));
+
+        // The key of a sign-in that was cancelled too late is in the Keychain all the same.
+        service.inner.server.keychain.save(KEY).unwrap();
+        service.finish_sign_in(&earlier, Ok("person@example.com".to_owned()));
+        assert_eq!(
+            service.snapshot().server_model.account.as_deref(),
+            Some("person@example.com")
+        );
+        assert!(service.snapshot().server_model.signing_in);
+    }
+
+    #[test]
+    fn only_a_key_from_a_sign_in_is_deleted_on_the_server_and_a_failure_is_told() {
+        let server = Fake::answering(vec![answer(204, "", "")]);
+        let (service, _root) = service_with_server_at(&server.origin);
+        let sign_in = |service: &TranscriptionService| {
+            service.inner.server.keychain.save(KEY).unwrap();
+            let cancel = open_sign_in(service);
+            service.finish_sign_in(&cancel, Ok("person@example.com".to_owned()));
+        };
+        sign_in(&service);
+        service.delete_server_key().unwrap();
+        assert_eq!(message_code(&service), None);
+        assert_eq!(service.inner.server.keychain.read(), Ok(None));
+        let asked = server.asked();
+        assert_eq!(asked.len(), 1);
+        assert!(asked[0].starts_with("DELETE /api/app-key "));
+
+        let (service, _root) = service_with_server_at(NOWHERE);
+        service.save_server_key(KEY).unwrap();
+        service.delete_server_key().unwrap();
+        assert_eq!(message_code(&service), None, "the user made that key");
+        sign_in(&service);
+        service.delete_server_key().unwrap();
+        assert_eq!(
+            message_code(&service).as_deref(),
+            Some("server_key_not_revoked")
+        );
+        assert_eq!(service.server_key(), ServerKeyDto::Missing);
     }
 
     #[test]
@@ -822,7 +1042,6 @@ mod tests {
 
     #[test]
     fn a_refused_key_waits_for_another_one_or_another_try() {
-        const KEY: &str = "sk-example-AAAAAAAAAAAAAAAA_-";
         const NEXT: &str = "sk-example-BBBBBBBBBBBBBBBB_-";
         let (service, _root) = service();
         choose(&service, ModelChoice::Server);

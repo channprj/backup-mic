@@ -99,6 +99,16 @@ pub fn show(app: &AppHandle, label: &'static str) -> tauri::Result<()> {
     }
 }
 
+/// Brings the settings back in front after the browser was needed, unless they were closed.
+pub fn return_to_settings(app: &AppHandle) {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if is_visible(&handle, SETTINGS) {
+            let _ = show(&handle, SETTINGS);
+        }
+    });
+}
+
 pub fn is_visible(app: &AppHandle, label: &str) -> bool {
     app.get_webview_window(label)
         .is_some_and(|window| window.is_visible().unwrap_or(false))

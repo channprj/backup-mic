@@ -20,6 +20,7 @@ use crate::{
     dto::{AppSnapshotDto, RuleTestResultDto, TrashProposalSummaryDto},
     orchestrator,
     platform::macos::priority::{Priority, run_at},
+    transcription::backup_folder_changed,
     window,
 };
 
@@ -173,6 +174,7 @@ fn settle_folder_choice(
     if !changed {
         return report.snapshot();
     }
+    backup_folder_changed(app);
     if let Err(error) = state.record_activity(
         app,
         activity("destination_changed", None, None, ActivitySeverity::Info),

@@ -18,6 +18,7 @@ use crate::lifecycle::StartupRecord;
 use crate::platform::device_registry::DeviceRegistry;
 use crate::platform::macos::DiskArbitrationMonitor;
 use crate::rescan::{RescanDecision, RescanScheduler};
+use crate::transcription::backup_folder_changed;
 
 use super::run::{BackupTrigger, start_backup};
 use super::shared::{adapter_public_error, matched_legacy_transmitter};
@@ -115,8 +116,11 @@ impl DeviceOrchestrator {
                         state.refresh_storage(&app);
                         storage_due = now + state.storage_interval();
                     }
-                    if state.take_storage_recovery() && state.automatic_backup_enabled() {
-                        intent.request(BackupTrigger::DestinationAvailable);
+                    if state.take_storage_recovery() {
+                        backup_folder_changed(&app);
+                        if state.automatic_backup_enabled() {
+                            intent.request(BackupTrigger::DestinationAvailable);
+                        }
                     }
                     scheduler.set_interval(state.rescan_interval(), now);
                     let matched_sources = state.matched_sources();
