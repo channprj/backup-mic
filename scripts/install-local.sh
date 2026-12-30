@@ -21,7 +21,7 @@ release_app="$1"
 expected_version="${2:-}"
 if [[ -z "$expected_version" ]]; then
   [[ -f "$PROJECT_ROOT/VERSION" && ! -L "$PROJECT_ROOT/VERSION" ]] || {
-    echo "VERSION is unavailable; run Headatever before installation." >&2
+    echo "VERSION is unavailable; issue a version with 'sh scripts/headver2.sh bump' (see README.md) before installation." >&2
     exit 2
   }
   expected_version="$(tr -d '\r\n' < "$PROJECT_ROOT/VERSION")"

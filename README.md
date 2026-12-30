@@ -51,6 +51,20 @@ pnpm build install open
 
 현재 `VERSION`으로 빌드하며, 앱은 `~/Applications`에 설치됩니다. 로컬 빌드는 ad-hoc 서명을 사용하며 Apple 공증은 포함하지 않습니다.
 
+## 릴리스
+
+버전은 `{head}.{yearweek}.{patch}` 형식입니다. `yearweek`는 ISO 8601 주 기준 연도 두 자리와 주 번호 두 자리(`Asia/Seoul`)이고, `patch`는 매주 0부터 다시 시작합니다. `head`는 `.headver2`에서 사람이 올립니다.
+
+1. `sh scripts/headver2.sh bump`로 버전을 발급합니다. `.headver2`를 갱신하고 새 버전을 출력합니다. 릴리스마다 한 번만 실행합니다.
+2. 출력된 버전을 다음 파일에 씁니다.
+   - `VERSION`
+   - `package.json`
+   - `src-tauri/tauri.conf.json`
+   - `src-tauri/Cargo.toml`
+   - `src-tauri/crates/backup-core/Cargo.toml`
+3. `cargo update --manifest-path src-tauri/Cargo.toml --workspace --offline`으로 `src-tauri/Cargo.lock`의 `backup-mic`과 `backup-core` 버전을 맞춥니다.
+4. `.headver2`와 위 파일들을 `chore(release): v<버전>`으로 함께 커밋하고 `git tag -a v<버전> -m v<버전>`으로 태그를 답니다.
+
 ## 개발 검사
 
 Python 3.9 이상, ripgrep, Gitleaks 8.30 이상과 `cargo-audit`가 필요합니다.
